@@ -108,10 +108,302 @@ def _read_text_bytes(raw):
 _DOC_HEADING_RE = None   # 惰性编译：Word 标题样式名 → HTML 标题级别
 
 
-def _cell_html(cell):
-    """表格单元格 → HTML：保留段落数（多段用 <br> 分隔），嵌套表格内联为文本。"""
-    paras = [p.text.strip() for p in cell.paragraphs if p.text.strip()]
-    inner = "<br>".join(htmlmod.escape(t) for t in paras)
+def _img_support():
+    """惰性获取图片支持模块（独立使用 docs_module 时可能没有 Qt）。"""
+    try:
+        import image_support
+        return image_support
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- 内嵌图片提取
+# 导入 HTML / Markdown / DOCX 等「文件里内嵌图片」的文档时，把 data URI、
+# 文件内相对/绝对路径、Word 媒体文件全部落盘到 图片/，正文只保留
+# 「图片/xxx.png」相对路径。这样：
+#   * 正文 HTML 不会因数 MB base64 超过 512KB 上限被截断（图片不再缺失）；
+#   * 源文件删除/换目录后图片仍在加密仓库里；
+#   * 预览、编辑、导出、打印走同一套图片解析逻辑。
+_MIME_IMG_EXT = {
+    "image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg",
+    "image/gif": ".gif", "image/bmp": ".bmp", "image/webp": ".webp",
+    "image/tiff": ".tif", "image/tif": ".tif", "image/x-icon": ".ico",
+    "image/vnd.microsoft.icon": ".ico", "image/svg+xml": ".svg",
+}
+_IMG_REMOTE_PREFIX = ("http://", "https://", "//", "cid:", "about:", "javascript:")
+
+
+def _local_image_path(src, base_dir):
+    """把文档里的本地图片引用解析成磁盘路径；相对路径相对源文件所在目录。"""
+    s = htmlmod.unescape(str(src or "")).strip().strip('"\'')
+    if not s:
+        return ""
+    variants = [s]
+    try:
+        from urllib.parse import unquote
+        if "%" in s:
+            variants.append(unquote(s))
+    except Exception:
+        pass
+    for v in variants:
+        low = v.lower()
+        if low.startswith(("data:",) + _IMG_REMOTE_PREFIX):
+            continue
+        q = v
+        if q.lower().startswith("file:"):
+            try:
+                from PyQt5.QtCore import QUrl
+                q = QUrl(q).toLocalFile() or q[5:].lstrip("/")
+            except Exception:
+                q = q[5:].lstrip("/")
+        q = re.split(r'[?#]', q, 1)[0].replace("\\", os.sep)
+        cands = []
+        if os.path.isabs(q):
+            cands.append(q)
+        else:
+            if base_dir:
+                cands.append(os.path.join(base_dir, q))
+            cands.append(os.path.join(os.getcwd(), q))
+        for c in cands:
+            try:
+                if c and os.path.isfile(c):
+                    return os.path.abspath(c)
+            except Exception:
+                continue
+    return ""
+
+
+def _import_embedded_src(src, base_dir, cache, IS=None, only_data=False):
+    """把图片引用（data URI / 本地文件）存进 图片/，返回相对路径；失败返回 ""。"""
+    IS = IS or _img_support()
+    if IS is None:
+        return ""
+    s = str(src or "").strip()
+    if not s:
+        return ""
+    if s in cache:
+        return cache[s]
+    rel = ""
+    low = s.lower()
+    try:
+        if low.startswith("data:"):
+            mime, raw = IS.decode_data_uri(s)
+            if raw:
+                mime = (mime or "").lower()
+                if mime.startswith("image/") or not mime:
+                    saved = IS.save_image_bytes(raw, _MIME_IMG_EXT.get(mime, ""), mime)
+                    if saved:
+                        rel = IS.rel_path(saved)
+        elif not only_data and not low.startswith(_IMG_REMOTE_PREFIX):
+            p = _local_image_path(s, base_dir)
+            if p:
+                saved = IS.import_file(p)
+                if saved:
+                    rel = IS.rel_path(saved)
+    except Exception:
+        rel = ""
+    cache[s] = rel
+    return rel
+
+
+_HTML_IMG_TAG_RE = re.compile(r'<img\b[^>]*>', re.I)
+_HTML_IMG_SRC_Q_RE = re.compile(r'(\bsrc\s*=\s*)(["\'])(.*?)\2', re.I | re.S)
+_HTML_IMG_SRC_UQ_RE = re.compile(r'(\bsrc\s*=\s*)(?!["\'])([^\s>]+)', re.I)
+
+
+def _rewrite_img_tag(tag, base_dir, cache, IS, only_data=False):
+    done = [False]
+
+    def _fix_q(m):
+        rel = _import_embedded_src(m.group(3), base_dir, cache, IS, only_data)
+        if not rel:
+            return m.group(0)
+        done[0] = True
+        return m.group(1) + m.group(2) + rel + m.group(2)
+
+    new = _HTML_IMG_SRC_Q_RE.sub(_fix_q, tag, count=1)
+
+    if not done[0]:
+        def _fix_uq(m):
+            rel = _import_embedded_src(m.group(2), base_dir, cache, IS, only_data)
+            if not rel:
+                return m.group(0)
+            return m.group(1) + '"' + rel + '"'
+
+        new = _HTML_IMG_SRC_UQ_RE.sub(_fix_uq, new, count=1)
+    return new
+
+
+def _rewrite_html_embedded_images(html_text, base_dir, cache=None, IS=None, only_data=False):
+    """HTML 里的 <img src> 与 CSS url(data:image/...) 落盘并改写为 图片/xxx。
+
+    only_data=True 时只处理 data:image（用于修复已存储正文，避免把已有的
+    图片/xxx 相对路径再次复制一份）。
+    """
+    if not html_text:
+        return html_text
+    IS = IS or _img_support()
+    if IS is None:
+        return html_text
+    cache = {} if cache is None else cache
+    out = _HTML_IMG_TAG_RE.sub(
+        lambda m: _rewrite_img_tag(m.group(0), base_dir, cache, IS, only_data), html_text)
+
+    def _fix_css(m):
+        quote, src = m.group(1) or "", m.group(2)
+        rel = _import_embedded_src(src, base_dir, cache, IS, only_data)
+        if not rel:
+            return m.group(0)
+        return "url(%s%s%s)" % (quote, rel, quote)
+
+    out = re.sub(r'url\(\s*(["\']?)(data:image/[^)"\']+)\1\s*\)', _fix_css, out, flags=re.I)
+    return out
+
+
+_MD_IMG_FULL_RE = re.compile(
+    r'!\[([^\]]*)\]\(\s*(?:<([^>\n]+)>|([^)\s]+))(\s+(?:"[^"]*"|\'[^\']*\'))?\s*\)')
+
+
+def _rewrite_markdown_embedded_images(md_text, base_dir, cache=None, IS=None):
+    """Markdown 里 ![alt](src) 与内嵌 <img> 的图片落盘并改写为 ![](图片/xxx)。"""
+    if not md_text:
+        return md_text
+    IS = IS or _img_support()
+    if IS is None:
+        return md_text
+    cache = {} if cache is None else cache
+    out = _rewrite_html_embedded_images(md_text, base_dir, cache, IS)
+
+    def rep(m):
+        alt, src = m.group(1), (m.group(2) or m.group(3) or "")
+        title = m.group(4) or ""
+        rel = _import_embedded_src(src, base_dir, cache, IS)
+        if not rel:
+            return m.group(0)
+        return "![%s](%s%s)" % (alt, rel, title)
+
+    return _MD_IMG_FULL_RE.sub(rep, out)
+
+
+# ---------------------------------------------------------------- DOCX 解析
+_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_A_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_MC_NS = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_V_NS = "{urn:schemas-microsoft-com:vml}"
+
+
+def _docx_rids(el):
+    """取一个 drawing/pict 元素里引用的全部图片关系 id。"""
+    rids = []
+    try:
+        for node in el.iter():
+            tag = node.tag
+            rid = ""
+            if tag == _A_NS + "blip":
+                rid = node.get(_R_NS + "embed") or node.get(_R_NS + "link") or ""
+            elif tag == _V_NS + "imagedata":
+                rid = node.get(_R_NS + "id") or node.get(_R_NS + "embed") or ""
+            if rid and rid not in rids:
+                rids.append(rid)
+    except Exception:
+        pass
+    return rids
+
+
+def _docx_image_html(part, rid, image_dir, cache, IS):
+    """把 Word 关系里的图片字节存进 图片/，返回 <img> 片段（失败返回 ""）。"""
+    if rid in cache:
+        return cache[rid]
+    html = ""
+    try:
+        rel = part.related_parts.get(rid)
+        blob = getattr(rel, "blob", None) if rel is not None else None
+        if blob and IS is not None:
+            pn = str(getattr(rel, "partname", "") or "")
+            ext = os.path.splitext(pn)[1].lower()
+            saved = IS.save_image_bytes(blob, ext)
+            if saved:
+                rpath = IS.rel_path(saved)
+                try:
+                    w, h = IS.image_size(saved)
+                    nw, nh = IS.fit_size(w, h, IS.MAX_INSERT_WIDTH)
+                except Exception:
+                    nw = nh = 0
+                if nw:
+                    html = '<img src="%s" width="%d" height="%d" />' % (rpath, nw, nh)
+                else:
+                    html = '<img src="%s" />' % rpath
+    except Exception:
+        html = ""
+    cache[rid] = html
+    return html
+
+
+def _docx_xml_to_html(el, part, image_dir, cache, IS):
+    """按 XML 顺序把 Word 段落/单元格转成 HTML，保留文字、换行与内嵌图片位置。"""
+    out = []
+
+    def walk(node):
+        for ch in list(node):
+            tag = ch.tag
+            if not isinstance(tag, str):
+                continue
+            if tag == _MC_NS + "AlternateContent":
+                # 同一图片在 Choice 与 Fallback 里各有一份，只取 Choice 防止重复
+                choice = ch.find(_MC_NS + "Choice")
+                if choice is not None:
+                    walk(choice)
+                continue
+            if tag == _W_NS + "t":
+                if ch.text:
+                    out.append(htmlmod.escape(ch.text))
+            elif tag == _W_NS + "tab":
+                out.append("&emsp;")
+            elif tag in (_W_NS + "br", _W_NS + "cr"):
+                out.append("<br>")
+            elif tag == _W_NS + "noBreakHyphen":
+                out.append("-")
+            elif tag in (_W_NS + "drawing", _W_NS + "pict", _W_NS + "object"):
+                for rid in _docx_rids(ch):
+                    img = _docx_image_html(part, rid, image_dir, cache, IS) if image_dir else ""
+                    if img:
+                        out.append(img)
+                # 文本框内容（drawing 内嵌 w:txbxContent）
+                for sub in ch.iter():
+                    if isinstance(sub.tag, str) and sub.tag.endswith("}txbxContent"):
+                        walk(sub)
+                continue
+            elif tag in (_W_NS + "pPr", _W_NS + "rPr", _W_NS + "tblPr",
+                         _W_NS + "trPr", _W_NS + "tcPr", _W_NS + "sectPr",
+                         _W_NS + "instrText", _W_NS + "delText"):
+                continue
+            else:
+                walk(ch)
+
+    walk(el)
+    return "".join(out)
+
+
+def _docx_paragraph_html(p, part, image_dir, cache, IS):
+    try:
+        return _docx_xml_to_html(p._p, part, image_dir, cache, IS)
+    except Exception:
+        return htmlmod.escape(p.text or "")
+
+
+def _cell_html(cell, part=None, image_dir=None, cache=None, IS=None):
+    """表格单元格 → HTML：保留段落数（多段用 <br> 分隔）与内嵌图片。"""
+    paras = []
+    if part is not None and image_dir and IS is not None:
+        for p in cell.paragraphs:
+            h = _docx_paragraph_html(p, part, image_dir, cache, IS)
+            plain = re.sub(r'<[^>]+>', '', h).replace("&nbsp;", "").strip()
+            if plain or "<img" in h:
+                paras.append(h)
+    else:
+        paras = [htmlmod.escape(p.text.strip()) for p in cell.paragraphs if p.text.strip()]
+    inner = "<br>".join(paras)
     # 嵌套表格：把嵌套内容按行拼接为文本，避免完全丢失
     for t in cell.tables:
         for row in t.rows:
@@ -121,14 +413,20 @@ def _cell_html(cell):
     return inner or "&nbsp;"
 
 
-def _docx_to_html(path, progress=None):
-    """docx → HTML：按文档真实顺序输出段落 / 标题 / 表格。
+def _docx_to_html(path, progress=None, image_dir=None):
+    """docx → HTML：按文档真实顺序输出段落 / 标题 / 表格 / 内嵌图片。
 
     旧实现先遍历 doc.paragraphs 再遍历 doc.tables，表格全部被挪到文档末尾，
     段落与表格的相对位置丢失；这里用 iter_inner_content（python-docx 1.1+）
     按 body 顺序混合迭代，表格位置与 Word 原文一致，表格内容完整保留。
+    传入 image_dir 时，Word 内嵌图片（word/media/*）全部落盘到 图片/，
+    正文改写为相对路径引用。
     """
     doc = DocxDocument(path)
+    part = doc.part
+    IS = _img_support() if image_dir else None
+    use_img = bool(image_dir) and IS is not None
+    img_cache = {}
     global _DOC_HEADING_RE
     if _DOC_HEADING_RE is None:
         _DOC_HEADING_RE = re.compile(r"[Hh]eading (\d)")
@@ -142,19 +440,28 @@ def _docx_to_html(path, progress=None):
             parts.append("<table border='1' cellpadding='5' cellspacing='0'>")
             for row in item.rows:
                 parts.append("<tr>" + "".join(
-                    "<td>%s</td>" % _cell_html(c) for c in row.cells) + "</tr>")
+                    "<td>%s</td>" % _cell_html(
+                        c, part if use_img else None,
+                        image_dir if use_img else None, img_cache, IS)
+                    for c in row.cells) + "</tr>")
             parts.append("</table>")
             continue
         # Paragraph
         text = item.text.strip()
-        if not text:
-            continue
-        m = _DOC_HEADING_RE.match(item.style.name or "") if item.style else None
-        if m:
-            level = min(max(int(m.group(1)), 1), 4) + 1   # Heading1 → h2，避免 h1 过大
-            parts.append("<h%d>%s</h%d>" % (level, htmlmod.escape(text), level))
+        if use_img:
+            inner = _docx_paragraph_html(item, part, image_dir, img_cache, IS)
+            if not text and "<img" not in inner:
+                continue
         else:
-            parts.append("<p>%s</p>" % htmlmod.escape(text))
+            if not text:
+                continue
+            inner = htmlmod.escape(text)
+        m = _DOC_HEADING_RE.match(item.style.name or "") if item.style else None
+        if m and text:
+            level = min(max(int(m.group(1)), 1), 4) + 1   # Heading1 → h2，避免 h1 过大
+            parts.append("<h%d>%s</h%d>" % (level, inner, level))
+        else:
+            parts.append("<p>%s</p>" % inner)
     return "".join(parts) or "<p>（空文档）</p>"
 
 
@@ -229,17 +536,29 @@ def parse_file(path, image_dir=None, progress=None):
 
     if ext in (".html", ".htm"):
         text = _read_text_bytes(raw)
+        if image_dir:
+            try:
+                text = _rewrite_html_embedded_images(
+                    text, os.path.dirname(os.path.abspath(path)))
+            except Exception:
+                pass
         return _finish(dict(title=title, content=_html_to_plain(text), content_html=text,
                             orig_b64=orig_b64, readonly=False))
 
     if ext in (".md", ".markdown", ".mdown", ".mkd"):
         # Markdown：保留源码，交给主程序的 md_render 在预览时渲染
         text = _read_text_bytes(raw)
+        if image_dir:
+            try:
+                text = _rewrite_markdown_embedded_images(
+                    text, os.path.dirname(os.path.abspath(path)))
+            except Exception:
+                pass
         return _finish(dict(title=title, content=text, content_html="", md=True,
                             orig_b64=orig_b64, readonly=False))
 
     if ext == ".docx" and DocxDocument is not None:
-        h = _docx_to_html(path, progress)
+        h = _docx_to_html(path, progress, image_dir=image_dir)
         return _finish(dict(title=title, content=_html_to_plain(h), content_html=h,
                             orig_b64=orig_b64, readonly=False))
 
@@ -249,7 +568,7 @@ def parse_file(path, image_dir=None, progress=None):
         conv = _doc_to_docx(path)
         if conv and DocxDocument is not None:
             try:
-                h = _docx_to_html(conv, progress)
+                h = _docx_to_html(conv, progress, image_dir=image_dir)
                 return _finish(dict(title=title, content=_html_to_plain(h), content_html=h,
                                     orig_b64=orig_b64, readonly=False))
             finally:
@@ -276,6 +595,22 @@ def parse_file(path, image_dir=None, progress=None):
                 if progress and ri % 500 == 0:
                     progress.tick(0, "解析 Excel 行 %d" % ri)
             parts.append("</table>")
+            # 工作表里的内嵌图片（openpyxl 读取）同样落盘到 图片/ 保留
+            IS = _img_support() if image_dir else None
+            if IS is not None:
+                for im in getattr(ws, "_images", None) or []:
+                    try:
+                        raw_im = im._data()
+                        saved = IS.save_image_bytes(raw_im, ".png")
+                        if not saved:
+                            continue
+                        rel = IS.rel_path(saved)
+                        w, h = IS.image_size(saved)
+                        nw, nh = IS.fit_size(w, h, IS.MAX_INSERT_WIDTH)
+                        attr = ' width="%d" height="%d"' % (nw, nh) if nw else ""
+                        parts.append('<p><img src="%s"%s /></p>' % (rel, attr))
+                    except Exception:
+                        continue
         h = "".join(parts)
         return _finish(dict(title=title, content=_html_to_plain(h), content_html=h,
                             orig_b64=orig_b64, readonly=False))
@@ -309,11 +644,24 @@ def parse_file(path, image_dir=None, progress=None):
             return _finish(dict(title=title, content=text, content_html=h,
                                 orig_b64=orig_b64, readonly=True))
 
-    # 图片：Qt 支持的所有图片格式，嵌入 base64
+    # 图片：Qt 支持的所有图片格式。有 image_dir 时优先落盘为 图片/xxx 相对路径
+    # （不再把数 MB base64 塞进正文：超过 512KB 会被截断，图片就丢了/显示空白）。
     from PyQt5.QtGui import QImageReader
+    IS = _img_support()
     img_exts = set(bytes(e).decode("ascii") for e in QImageReader.supportedImageFormats())
-    if ext.lstrip(".") in img_exts:
-        if big:
+    is_img = (ext.lstrip(".") in img_exts) or (IS is not None and IS.is_image_file(path))
+    if is_img:
+        if image_dir and IS is not None:
+            saved = IS.import_file(path)
+            if saved:
+                rel = IS.rel_path(saved)
+                w, h = IS.image_size(saved)
+                nw, nh = IS.fit_size(w, h, IS.MAX_INSERT_WIDTH)
+                attr = ' width="%d" height="%d"' % (nw, nh) if nw else ""
+                h = '<p align="center"><img src="%s"%s /></p>' % (rel, attr)
+                return _finish(dict(title=title, content="", content_html=h,
+                                    orig_b64="", readonly=True, img=True))
+        if big or not orig_b64:
             # 大图片不内嵌（避免数 MB base64），提示由调用方外置原文件
             h = "<p align='center'>（图片较大，已保存为原始文件，可用「导出原始文件」查看）</p>"
             return _finish(dict(title=title, content="", content_html=h,

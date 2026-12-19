@@ -12,9 +12,12 @@
 """
 import os
 import re
+import io
+import html as _html
 import base64
 import hashlib
 from datetime import datetime
+from urllib.parse import unquote
 
 from PyQt5.QtCore import Qt, QUrl, QBuffer, QIODevice
 from PyQt5.QtGui import (
@@ -24,6 +27,19 @@ from PyQt5.QtGui import (
 IMG_DIR_NAME = "图片"          # 数据目录下的图片子目录
 MAX_INSERT_WIDTH = 640        # 插入 / 显示时的默认最大宽度（px）
 MAX_KEEP_EDGE = 2000          # 超过该边长的图片落盘时等比缩小（避免体积失控）
+# Qt 插件列表之外也按图片处理的后缀（解码失败时用 PIL 自动转 PNG / 提示）
+EXTRA_IMAGE_EXTS = {".jfif", ".jpe", ".heic", ".heif"}
+MIME_EXT = {
+    "image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg",
+    "image/gif": ".gif", "image/bmp": ".bmp", "image/webp": ".webp",
+    "image/tiff": ".tif", "image/tif": ".tif", "image/x-icon": ".ico",
+    "image/vnd.microsoft.icon": ".ico", "image/svg+xml": ".svg",
+}
+# PIL 兜底解码的像素上限（避免超大图直接撑爆内存，需先等比缩小）
+_PIL_SHRINK_PIXELS = 36 * 1000 * 1000
+PIL_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".jpe", ".jfif", ".gif", ".bmp",
+                  ".webp", ".tif", ".tiff", ".ico", ".tga", ".ppm", ".pgm",
+                  ".pbm", ".pcx", ".heic", ".heif", ".avif", ".im", ".xpm"}
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "数据"))
 _loader = None                # 可选：主程序注入的「当前数据目录」取得函数
@@ -72,7 +88,8 @@ def supported_exts():
 
 
 def is_image_file(path):
-    return os.path.splitext(str(path or ""))[1].lower() in supported_exts()
+    ext = os.path.splitext(str(path or ""))[1].lower()
+    return ext in supported_exts() or ext in EXTRA_IMAGE_EXTS or ext in PIL_IMAGE_EXTS
 
 
 # ---------------------------------------------------------------- 落盘
@@ -144,20 +161,199 @@ def save_qimage(img):
     return save_bytes(bytes(buf.data()), ".png")
 
 
+def decode_data_uri(src):
+    """解析 data:image/...[...;base64],内容 → (mime, raw_bytes)；失败返回 (None, None)。
+
+    容错：base64 里的换行/空格、HTML 实体、URL 百分号编码、缺少 ;base64 标记。
+    """
+    s = str(src or "").strip()
+    if s[:5].lower() != "data:" or "," not in s:
+        return None, None
+    try:
+        head, body = s.split(",", 1)
+    except ValueError:
+        return None, None
+    hl = head.lower()
+    mime = hl[5:].split(";")[0].strip() or "image/png"
+    body = _html.unescape(body).strip()
+    is_b64 = (";base64" in hl) or bool(re.match(r'^[A-Za-z0-9+/=%\s]+$', body[:200] or ""))
+    raw = b""
+    try:
+        if is_b64:
+            data = unquote(body)
+            data = re.sub(r'\s+', '', data)
+            pad = (-len(data)) % 4
+            if pad:
+                data += "=" * pad
+            try:
+                raw = base64.b64decode(data, validate=False)
+            except Exception:
+                raw = base64.urlsafe_b64decode(data)
+        else:
+            raw = unquote(body).encode("utf-8", "replace")
+    except Exception:
+        return None, None
+    if not raw:
+        return None, None
+    return mime, raw
+
+
+def _pil_image_to_qimage(im):
+    """PIL Image → QImage（RGB/RGBA；超大图先等比缩小）。"""
+    try:
+        from PIL import Image, ImageOps
+        try:
+            im = ImageOps.exif_transpose(im)
+        except Exception:
+            pass
+        w, h = im.size
+        if w <= 0 or h <= 0:
+            return None
+        pixels = float(w) * float(h)
+        if pixels > _PIL_SHRINK_PIXELS:
+            scale = (_PIL_SHRINK_PIXELS / pixels) ** 0.5
+            nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
+            im = im.resize((nw, nh), Image.LANCZOS)
+            w, h = im.size
+        has_alpha = False
+        try:
+            has_alpha = im.mode in ("RGBA", "LA", "PA") or (
+                im.mode == "P" and "transparency" in im.info) or (
+                im.mode == "RGBa" or im.mode == "RGBX")
+        except Exception:
+            has_alpha = False
+        if has_alpha:
+            conv = im.convert("RGBA")
+            raw = conv.tobytes("raw", "RGBA")
+            q = QImage(raw, w, h, w * 4, QImage.Format_RGBA8888)
+        else:
+            conv = im.convert("RGB")
+            raw = conv.tobytes("raw", "RGB")
+            q = QImage(raw, w, h, w * 3, QImage.Format_RGB888)
+        if q.isNull():
+            return None
+        return q.copy()      # 脱离 Python bytes 缓冲区
+    except Exception:
+        return None
+
+
+def _pil_bytes_to_image(raw):
+    if not raw:
+        return None
+    try:
+        from PIL import Image
+        try:
+            Image.MAX_IMAGE_PIXELS = 400 * 1000 * 1000
+        except Exception:
+            pass
+        with Image.open(io.BytesIO(raw)) as im:
+            im.load()
+            return _pil_image_to_qimage(im)
+    except Exception:
+        return None
+
+
+def image_from_bytes(raw):
+    """字节 → QImage：先 Qt 原生解码，失败走 PIL 兜底。"""
+    if not raw:
+        return None
+    img = QImage()
+    try:
+        if img.loadFromData(raw) and not img.isNull():
+            return img
+    except Exception:
+        pass
+    return _pil_bytes_to_image(raw)
+
+
+def _pil_file_to_image(path):
+    try:
+        from PIL import Image
+        try:
+            Image.MAX_IMAGE_PIXELS = 400 * 1000 * 1000
+        except Exception:
+            pass
+        with Image.open(path) as im:
+            im.load()
+            return _pil_image_to_qimage(im)
+    except Exception:
+        return None
+
+
+def save_image_bytes(raw, ext=None, mime=None):
+    """把图片字节校验后保存进 图片/ 目录，返回绝对路径（失败返回 ""）。
+
+    优先保留原格式原始字节（无损）；Qt 不能解码或后缀不认识时用 PIL 解码
+    并统一转存 PNG，保证之后一定能显示。
+    """
+    if not raw:
+        return ""
+    try:
+        raw = bytes(raw)
+    except Exception:
+        return ""
+    e = (ext or "").strip().lower()
+    if not e and mime:
+        e = MIME_EXT.get(str(mime).lower(), "")
+    if e and not e.startswith("."):
+        e = "." + e
+    if e == ".jpe":
+        e = ".jpg"
+    if e == ".jpeg":
+        e = ".jpg"
+    img = QImage()
+    qt_ok = False
+    try:
+        qt_ok = img.loadFromData(raw) and not img.isNull()
+    except Exception:
+        qt_ok = False
+    if qt_ok:
+        if e in supported_exts():
+            p = save_bytes(raw, e)
+            if p:
+                return p
+        else:
+            # Qt 能解码但后缀不在支持列表（如 .jfif / 无后缀）：转存 PNG
+            buf = QBuffer()
+            buf.open(QIODevice.WriteOnly)
+            if img.save(buf, "PNG"):
+                p = save_bytes(bytes(buf.data()), ".png")
+                if p:
+                    return p
+            return ""
+    # Qt 解不出来：用 PIL 解码 → PNG（自动支持 HEIC/AVIF/异常编码等）
+    pil_img = _pil_bytes_to_image(raw)
+    if pil_img is None or pil_img.isNull():
+        return ""
+    return save_qimage(pil_img)
+
+
 def import_file(src):
-    """把本地图片文件复制进 图片/ 目录（保持原格式，不重新编码），返回新路径。"""
+    """把本地图片文件复制进 图片/ 目录，返回新路径（无法识别返回 ""）。
+
+    原格式能被 Qt 解码时保持原字节不重新编码；不支持/异常的格式自动用
+    PIL 转存 PNG，避免“导入后显示为空白/不可查看”。
+    """
     if not src or not os.path.exists(src):
         return ""
     ext = os.path.splitext(src)[1].lower()
-    if ext not in supported_exts():
-        return ""
-    # 超大图片：分块复制，绝不把整份文件读进内存（去重对超大文件收益很低）
+    # 超大图片：分块复制，避免整份读进内存；若 Qt 不能解码再改用 PIL 转换
     try:
         import stream_support as SS
         if SS.file_size(src) > SS.STREAM_LIMIT:
             path = _unique(image_dir(), os.path.basename(src))
             SS.stream_copy(src, path)
-            return path
+            probe = QImage(path)
+            if not probe.isNull():
+                return path
+            conv = _pil_file_to_image(src)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            if conv is None or conv.isNull():
+                return ""
+            return save_qimage(conv)
     except Exception:
         pass
     try:
@@ -165,63 +361,80 @@ def import_file(src):
             raw = f.read()
     except OSError:
         return ""
-    saved = save_bytes(raw, ext)
-    if saved:
-        return saved
-    # 兜底：去重逻辑失败时至少把文件复制过去
-    try:
-        d = image_dir()
-        path = _unique(d, os.path.basename(src))
-        _write(path, raw)
-        return path
-    except Exception:
-        return ""
+    return save_image_bytes(raw, ext)
 
 
 # ---------------------------------------------------------------- 解析 / 加载
+def _src_variants(src):
+    s = _html.unescape(str(src or "").strip()).strip('"\'').strip()
+    out = []
+    if not s:
+        return out
+    for v in (s, unquote(s) if "%" in s else ""):
+        if v and v not in out:
+            out.append(v)
+    return out
+
+
 def resolve_path(src):
     """把正文里的 src 解析成磁盘上真实存在的文件路径；找不到返回空串。"""
-    s = str(src or "").strip()
-    if not s or s.startswith(("data:", "http://", "https://")):
-        return ""
-    if s.startswith("file:"):
-        try:
-            s = QUrl(s).toLocalFile()
-        except Exception:
-            s = s[8:]
-    s = s.replace("\\", os.sep)
-    cands = []
-    if os.path.isabs(s):
-        cands.append(s)
-    else:
-        cands.append(os.path.join(base_dir(), s))
-        cands.append(os.path.join(image_dir(create=False), s))
-        cands.append(os.path.join(image_dir(create=False), os.path.basename(s)))
-    cands.append(s)
-    for c in cands:
-        try:
-            if c and os.path.isfile(c):
-                return os.path.abspath(c)
-        except Exception:
+    out = []
+    for raw_v in _src_variants(src):
+        v = raw_v
+        low = v.lower()
+        if low.startswith(("data:", "http://", "https://", "//", "about:", "javascript:", "cid:")):
             continue
-    return ""
+        if low.startswith("file:"):
+            try:
+                v = QUrl(v).toLocalFile() or unquote(v[5:]).lstrip("/")
+            except Exception:
+                v = unquote(v[5:]).lstrip("/")
+        # 去掉查询串 / 锚点（文件名本身含 # ? 的情况极少，先试原样）
+        q = re.split(r'[?#]', v, 1)[0]
+        for cand_src in ([v, q] if q != v else [v]):
+            cand_src = cand_src.replace("\\", os.sep)
+            if not cand_src:
+                continue
+            cands = []
+            if os.path.isabs(cand_src):
+                cands.append(cand_src)
+            else:
+                cands.append(os.path.join(base_dir(), cand_src))
+                cands.append(os.path.join(image_dir(create=False), cand_src))
+                cands.append(os.path.join(image_dir(create=False), os.path.basename(cand_src)))
+                cands.append(os.path.join(os.getcwd(), cand_src))
+            cands.append(cand_src)
+            for c in cands:
+                try:
+                    if c and os.path.isfile(c):
+                        p = os.path.abspath(c)
+                        if p not in out:
+                            out.append(p)
+                except Exception:
+                    continue
+    return out[0] if out else ""
 
 
 def load_image(src):
-    """按 src 加载 QImage：支持 data:base64、file://、相对 / 绝对路径。"""
+    """按 src 加载 QImage：支持 data:base64、file://、相对 / 绝对路径。
+
+    先走 Qt 原生解码；失败时用 PIL 兜底（HEIC/AVIF/编码异常/插件缺失），
+    避免图片显示为空白。
+    """
     s = str(src or "").strip()
     if not s:
         return None
-    if s.startswith("data:"):
+    if s[:5].lower() == "data:":
         try:
-            head, b64 = s.split(",", 1)
-            raw = base64.b64decode(b64)
+            mime, raw = decode_data_uri(s)
+            if not raw:
+                return None
             key = "data:" + _md5(raw)
             hit = _cache.get(key)
             if hit:
                 return hit[2]
-            img = QImage()
-            if img.loadFromData(raw):
+            img = image_from_bytes(raw)
+            if img is not None and not img.isNull():
                 _cache[key] = (0, len(raw), img)
                 return img
         except Exception:
@@ -237,6 +450,8 @@ def load_image(src):
             return hit[2]
         img = QImage(path)
         if img.isNull():
+            img = _pil_file_to_image(path)
+        if img is None or img.isNull():
             return None
         if len(_cache) > 220:
             _cache.clear()

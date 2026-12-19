@@ -81,9 +81,22 @@ class DiaryDocument(QTextDocument):
 
     def loadResource(self, rtype, url):
         if rtype == QTextDocument.ImageResource:
-            img = image_support.load_image(url.toString())
-            if img is not None and not img.isNull():
-                return img
+            try:
+                cands = [url.toString()]
+                if url.isLocalFile():
+                    cands.append(url.toLocalFile())
+                cands.append(url.toEncoded().data().decode("ascii", "ignore"))
+            except Exception:
+                cands = [str(url)]
+            for src in cands:
+                if not src:
+                    continue
+                try:
+                    img = image_support.load_image(src)
+                except Exception:
+                    img = None
+                if img is not None and not img.isNull():
+                    return img
         return super().loadResource(rtype, url)
 
 

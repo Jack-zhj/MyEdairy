@@ -69,6 +69,7 @@ from PyQt5.QtCore import Qt, QTimer, QSize, QEvent, QRectF, QRect
 from PyQt5.QtGui import (
     QFont, QIcon, QPainter, QColor, QPixmap, QTextDocument, QTextCursor,
     QTextCharFormat, QTextFormat, QTextImageFormat, QImage,
+    QTextTableFormat, QTextTableCellFormat, QTextLength,
     QPainterPath, QLinearGradient
 )
 from PyQt5.QtWidgets import (
@@ -77,13 +78,13 @@ from PyQt5.QtWidgets import (
     QFileDialog, QMessageBox, QAbstractItemView, QFrame, QScrollArea,
     QColorDialog, QComboBox, QToolButton, QMenu, QWidgetAction,
     QSystemTrayIcon, QAction, QDialog, QStackedWidget, QInputDialog, QTabWidget,
-    QSizePolicy, QActionGroup, QProgressBar
+    QSizePolicy, QActionGroup, QProgressBar, QSpinBox, QCheckBox
 )
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 from PyQt5.QtPrintSupport import QPrintDialog, QPrinter
 
 APP_NAME = "记事本"
-APP_VERSION = "v2.1"
+APP_VERSION = "v2.2"
 APP_UPDATE_DATE = "2026-12-19"           # 本次版本更新日期（登录后首页、我的信息、登录侧栏展示）
 TECH_SUPPORT = "技术支持"                # 顶部菜单栏按钮
 TECH_QQ = "联系QQ：1577038926"           # 点击后弹窗内容
@@ -1211,7 +1212,7 @@ QPushButton#modeBtn:hover{border-color:$focus;}
 #fmtBar{background:$soft;border:1px solid $line2;border-radius:3px;}
 QPushButton#fmtBtnBold,QPushButton#fmtBtnItalic,QPushButton#fmtBtnUnderline,
 QPushButton#fmtColor,QPushButton#fmtBg,QPushButton#fmtBrush,QPushButton#fmtClear,
-QPushButton#fmtMd,QPushButton#fmtCode,QPushButton#fmtImg{
+QPushButton#fmtMd,QPushButton#fmtCode,QPushButton#fmtImg,QPushButton#fmtTable{
     border:1px solid transparent;background:transparent;color:$text;border-radius:3px;
     min-width:26px;min-height:24px;font-size:13px;padding:1px 5px;}
 QPushButton#fmtBtnBold{font-weight:700;font-size:14px;}
@@ -1224,9 +1225,11 @@ QPushButton#fmtClear{font-size:11px;color:$sub2;}
 QPushButton#fmtMd{font-size:11px;font-weight:600;padding:1px 8px;}
 QPushButton#fmtCode{font-size:11px;color:$sub2;padding:1px 8px;}
 QPushButton#fmtImg{font-size:11px;color:$link;padding:1px 8px;}
+QPushButton#fmtTable{font-size:11px;color:$link;padding:1px 8px;}
 QPushButton#fmtBtnBold:hover,QPushButton#fmtBtnItalic:hover,QPushButton#fmtBtnUnderline:hover,
 QPushButton#fmtColor:hover,QPushButton#fmtBg:hover,QPushButton#fmtBrush:hover,QPushButton#fmtClear:hover,
-QPushButton#fmtMd:hover,QPushButton#fmtCode:hover,QPushButton#fmtImg:hover{
+QPushButton#fmtMd:hover,QPushButton#fmtCode:hover,QPushButton#fmtImg:hover,
+QPushButton#fmtTable:hover{
     background:$hoverSoft;}
 QPushButton#fmtBtnBold:checked,QPushButton#fmtBtnItalic:checked,
 QPushButton#fmtBtnUnderline:checked,QPushButton#fmtBrush:checked,
@@ -1723,6 +1726,73 @@ class VaultLocationDialog(QDialog):
         return "", False
 
 
+def repair_embedded_images_in_data(d, work_dir=None):
+    """修复一条文档数据里内嵌/损坏的图片，返回是否发生改动。
+
+    1) 历史导入的 HTML 正文里残留 data:image base64（体积大、超 512KB 会被截断
+       导致图片缺失/白块）：解码落盘到 图片/，改写为「图片/xxx」相对路径；
+    2) 图片文档（ext 为图片格式）正文损坏（data URI 截断 / 无 <img>）：
+       用原文件 orig_path 或 orig_b64 重新落盘并重建显示正文。
+    """
+    if not IMG_AVAILABLE or not isinstance(d, dict):
+        return False
+    work_dir = work_dir or WORK_DIR
+    ext = (d.get("ext") or "").lower()
+    try:
+        is_img_node = bool(d.get("img")) or bool(ext and image_support.is_image_file("x" + ext))
+    except Exception:
+        is_img_node = bool(d.get("img"))
+    html_text = html_store.unpack(d.get("content_html") or "")
+    changed = False
+    if html_text and "data:image" in html_text.lower():
+        try:
+            import docs_module as DM
+            new_html = DM._rewrite_html_embedded_images(html_text, work_dir, only_data=True)
+        except Exception:
+            new_html = html_text
+        if new_html != html_text:
+            d["content_html"] = html_store.pack(new_html)
+            html_text = new_html
+            changed = True
+    if is_img_node:
+        cur = html_store.unpack(d.get("content_html") or "")
+        need_recover = (not cur.strip()) or ("data:image" in cur.lower()) \
+            or ("<img" not in cur.lower())
+        if not need_recover and is_img_node and (d.get("orig_path") or d.get("orig_b64")):
+            # 正文引用的图片文件丢失（例如历史清理误删）时，用原始文件重新恢复
+            try:
+                srcs = list(image_support.iter_img_srcs(cur))
+                if srcs and not any(image_support.resolve_path(s) for s in srcs):
+                    need_recover = True
+            except Exception:
+                pass
+        if need_recover:
+            saved = ""
+            try:
+                op = d.get("orig_path") or ""
+                cand = ""
+                if op:
+                    cand = op if os.path.isabs(op) else os.path.join(ATTACH_DIR, os.path.basename(op))
+                    if not os.path.isfile(cand):
+                        cand = ""
+                if cand:
+                    saved = image_support.import_file(cand)
+                if not saved and d.get("orig_b64"):
+                    raw = base64.b64decode(d.get("orig_b64"))
+                    saved = image_support.save_image_bytes(raw, ext or None)
+            except Exception:
+                saved = ""
+            if saved:
+                rel = image_support.rel_path(saved)
+                w, h = image_support.image_size(saved)
+                nw, nh = image_support.fit_size(w, h, image_support.MAX_INSERT_WIDTH)
+                attr = ' width="%d" height="%d"' % (nw, nh) if nw else ""
+                d["content_html"] = '<p align="center"><img src="%s"%s /></p>' % (rel, attr)
+                d["img"] = True
+                changed = True
+    return changed
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1763,6 +1833,7 @@ class MainWindow(QMainWindow):
         self.old_pos = None
         self.loading = False
         self.brush_format = None   # 格式刷取样格式
+        self._syncing_fmt = False  # 同步字体/字号下拉框时屏蔽信号（避免误套格式）
         self._really_quit = False  # 是否真正退出（区别于隐藏到托盘）
         self._tray_tip_shown = False
         self._composing = False    # 中文输入法组合输入中（拼音未上屏）
@@ -1978,30 +2049,43 @@ class MainWindow(QMainWindow):
 
     # ---------- 富文本编辑 ----------
     def apply_format(self, fmt):
-        """把字符格式应用到当前选中文字（或插入点之后的输入）"""
+        """把字符格式应用到当前选中文字；无选区时作用于插入点之后输入的文字。
+
+        支持：weight / italic / underline / fg / bg / size / family。
+        字体族与字号只影响所选文字（或接下来输入的字），不再整篇覆盖。
+        """
+        if not hasattr(self, "content"):
+            return
         cursor = self.content.textCursor()
-        if self.brush_format is not None:
-            # 格式刷：合并已取样的格式
-            merged = QTextCharFormat(self.brush_format)
-            for key, val in fmt.items():
-                if key == "weight": merged.setFontWeight(val)
-                elif key == "italic": merged.setFontItalic(val)
-                elif key == "underline": merged.setFontUnderline(val)
-                elif key == "fg": merged.setForeground(QColor(val))
-                elif key == "bg": merged.setBackground(QColor(val))
-                elif key == "size": merged.setFontPointSize(val)
-            cursor.mergeCharFormat(merged)
-        else:
-            f = QTextCharFormat()
-            for key, val in fmt.items():
-                if key == "weight": f.setFontWeight(val)
-                elif key == "italic": f.setFontItalic(val)
-                elif key == "underline": f.setFontUnderline(val)
-                elif key == "fg": f.setForeground(QColor(val))
-                elif key == "bg": f.setBackground(QColor(val))
-                elif key == "size": f.setFontPointSize(val)
-            cursor.mergeCharFormat(f)
+        target = QTextCharFormat(self.brush_format) if self.brush_format is not None \
+            else QTextCharFormat()
+        for key, val in (fmt or {}).items():
+            if key == "weight":
+                target.setFontWeight(val)
+            elif key == "italic":
+                target.setFontItalic(bool(val))
+            elif key == "underline":
+                target.setFontUnderline(bool(val))
+            elif key == "fg":
+                target.setForeground(QColor(val))
+            elif key == "bg":
+                target.setBackground(QColor(val))
+            elif key == "size":
+                try:
+                    target.setFontPointSize(float(val))
+                except Exception:
+                    pass
+            elif key == "family":
+                if val:
+                    target.setFontFamily(str(val))
+        cursor.mergeCharFormat(target)
         self.content.setTextCursor(cursor)
+        if not cursor.hasSelection():
+            # 无选区：同时设置编辑器当前格式，使随后输入的文字沿用所选字体/颜色
+            try:
+                self.content.mergeCurrentCharFormat(target)
+            except Exception:
+                pass
         self.content.setFocus()
 
     def toggle_bold(self):
@@ -2014,70 +2098,123 @@ class MainWindow(QMainWindow):
     def toggle_underline(self):
         self.apply_format({"underline": self.fmtBtnUnderline.isChecked()})
 
-    def on_font_size(self):
-        if self.loading: return
-        size = self.size_combo.currentData()
-        if size: self.apply_format({"size": float(size)})
+    def _selected_font_size(self):
+        """当前字号框的值（优先取输入文本，支持可编辑自定义字号）。"""
+        try:
+            txt = (self.size_combo.currentText() or "").strip()
+            v = float(txt)
+            if 0 < v <= 400:
+                return v
+        except Exception:
+            pass
+        try:
+            d = self.size_combo.currentData()
+            if d:
+                return float(d)
+        except Exception:
+            pass
+        return 0.0
 
-    # ---------- 正文显示字体（内容区整体字体类型/大小，可持久化） ----------
+    def on_font_size(self):
+        """字号下拉变化：只应用到选中文字（无选区则作用于之后输入的文字）。"""
+        if self.loading or getattr(self, "_syncing_fmt", False):
+            return
+        size = self._selected_font_size()
+        if size:
+            self.apply_format({"size": size})
+            try:
+                save_ui_config(font_size=int(round(size)))
+            except Exception:
+                pass
+
+    def _on_custom_size_entered(self):
+        """可编辑字号框：输入自定义字号后回车 / 失焦生效。"""
+        if self.loading or getattr(self, "_syncing_fmt", False):
+            return
+        size = self._selected_font_size()
+        if size:
+            self.apply_format({"size": size})
+            try:
+                save_ui_config(font_size=int(round(size)))
+            except Exception:
+                pass
+
+    def on_font_family_changed(self, family=None):
+        """字体下拉变化：只应用到选中文字（无选区则作用于之后输入的文字）。"""
+        if self.loading or getattr(self, "_syncing_fmt", False):
+            return
+        fam = (family or self.font_family_combo.currentText() or "").strip()
+        if not fam:
+            return
+        self.apply_format({"family": fam})
+        try:
+            save_ui_config(font_family=fam)
+        except Exception:
+            pass
+
+    # ---------- 字体 / 字号偏好（仅作为选区/后续输入的格式，不再整篇覆盖） ----------
     def display_font_pref(self):
-        """当前下拉选择的显示字体 (family, size)。"""
+        """当前下拉选择的字体 (family, size)。"""
         return (self.font_family_combo.currentText() or UI_FONT_FAMILY,
-                self.display_size_combo.currentData() or DISPLAY_FONT_DEFAULT)
+                self._selected_font_size() or DISPLAY_FONT_DEFAULT)
 
     def apply_display_font(self, family=None, size=None, persist=True):
-        """把字体类型/大小应用到整个内容区显示。
+        """把字体类型/字号应用到当前选区（无选区时作用于之后输入的文字）。
 
-        全选 merge：覆盖正文中已有的字符级字体设置（Word 导入的内联样式
-        也会跟随），标题层级等块级样式保留；同时作为之后新输入的默认字体。
+        不再全选 merge 覆盖整篇正文：已有文字的字体/字号保持不变，
+        只改用户选中的文字，保留每段文字各自的字体与颜色。
         """
         if not hasattr(self, "content"):
             return
-        family = family or self.font_family_combo.currentText() or UI_FONT_FAMILY
-        if not size:
-            size = self.display_size_combo.currentData() or DISPLAY_FONT_DEFAULT
-        size = float(size)
-        self.loading = True
-        try:
-            cursor = self.content.textCursor()
-            cursor.select(QTextCursor.Document)
-            fmt = QTextCharFormat()
-            fmt.setFontFamily(family)
-            fmt.setFontPointSize(size)
-            cursor.mergeCharFormat(fmt)
-            self.content.mergeCurrentCharFormat(fmt)   # 之后新输入的字体
-            self.content.setFont(QFont(family, int(size)))
-        finally:
-            self.loading = False
+        fmt = {}
+        if family:
+            fmt["family"] = family
+        if size:
+            try:
+                fmt["size"] = float(size)
+            except Exception:
+                pass
+        if fmt:
+            self.apply_format(fmt)
         if persist:
-            save_ui_config(font_family=family, font_size=int(size))
+            kw = {}
+            if family:
+                kw["font_family"] = family
+            if size:
+                try:
+                    kw["font_size"] = int(round(float(size)))
+                except Exception:
+                    pass
+            if kw:
+                try:
+                    save_ui_config(**kw)
+                except Exception:
+                    pass
 
     def on_display_font_changed(self):
-        """显示字体/字号下拉变化：立即应用并记住选择。"""
-        if self.loading:
-            return
-        family, size = self.display_font_pref()
-        self.apply_display_font(family, size, persist=True)
+        """兼容入口：字号下拉变化。"""
+        self.on_font_size()
 
     def restore_display_font(self):
-        """启动时恢复上次记住的显示字体设置（不重复写配置）。"""
+        """启动时恢复上次使用的字体/字号下拉选择（只回填控件，不改动正文格式）。"""
         cfg = load_ui_config()
         fam, size = cfg.get("font_family"), cfg.get("font_size")
         if not fam and not size:
             return
-        self.loading = True     # 防止 setCurrentIndex 触发 on_display_font_changed
+        self._syncing_fmt = True
         try:
             if fam:
                 i = self.font_family_combo.findText(fam)
                 if i >= 0:
                     self.font_family_combo.setCurrentIndex(i)
             if size:
-                j = self.display_size_combo.findData(size)
+                j = self.size_combo.findData(int(size))
                 if j >= 0:
-                    self.display_size_combo.setCurrentIndex(j)
+                    self.size_combo.setCurrentIndex(j)
+                elif self.size_combo.isEditable():
+                    self.size_combo.setEditText(str(int(size)))
         finally:
-            self.loading = False
-        self.apply_display_font(fam or None, size or None, persist=False)
+            self._syncing_fmt = False
 
     # 常用色板（色块直接点选，不弹系统对话框，避免退出/崩溃）
     TEXT_COLORS = [
@@ -2139,15 +2276,57 @@ class MainWindow(QMainWindow):
             self.apply_format({kind: c.name()})
 
     def clear_format(self):
+        """清除所选文字的全部字符格式（字体/字号/颜色/加粗/底纹…）。
+
+        只对文字片段逐段重置，跳过图片片段，避免把图片对象格式破坏；
+        无选区时清空当前输入格式，之后输入的文字回到默认样式。
+        """
+        if not hasattr(self, "content"):
+            return
+        doc = self.content.document()
         cursor = self.content.textCursor()
-        fmt = QTextCharFormat()
-        fmt.setFontWeight(QFont.Normal)
-        fmt.setFontItalic(False)
-        fmt.setFontUnderline(False)
-        fmt.setForeground(QColor("#3a332e"))
-        fmt.setBackground(Qt.transparent)
-        cursor.mergeCharFormat(fmt)
-        self.content.setTextCursor(cursor)
+        if not cursor.hasSelection():
+            self._syncing_fmt = True
+            try:
+                try:
+                    self.content.setCurrentCharFormat(QTextCharFormat())
+                except Exception:
+                    pass
+                cursor.setCharFormat(QTextCharFormat())
+                self.content.setTextCursor(cursor)
+            finally:
+                self._syncing_fmt = False
+            self.content.setFocus()
+            return
+        start, end = cursor.selectionStart(), cursor.selectionEnd()
+        ranges = []
+        blk = doc.findBlock(start)
+        while blk.isValid() and blk.position() < end:
+            it = blk.begin()
+            while not it.atEnd():
+                fr = it.fragment()
+                if fr.isValid():
+                    try:
+                        is_img = fr.charFormat().objectType() == QTextFormat.ImageObject
+                    except Exception:
+                        is_img = False
+                    if not is_img:
+                        fs, fe = fr.position(), fr.position() + fr.length()
+                        s, e = max(fs, start), min(fe, end)
+                        if e > s:
+                            ranges.append((s, e))
+                it += 1
+            blk = blk.next()
+        for s, e in reversed(ranges):
+            c = QTextCursor(doc)
+            c.setPosition(s)
+            c.setPosition(e, QTextCursor.KeepAnchor)
+            c.setCharFormat(QTextCharFormat())
+        nc = QTextCursor(doc)
+        nc.setPosition(start)
+        nc.setPosition(end, QTextCursor.KeepAnchor)
+        self.content.setTextCursor(nc)
+        self.sync_format_buttons()
         self.content.setFocus()
 
     def on_brush_toggle(self, checked):
@@ -2164,16 +2343,63 @@ class MainWindow(QMainWindow):
             self.brush_format = None
         self.content.setCursorWidth(2 if checked else 1)
 
+    def _sync_font_combos(self, fmt):
+        """把光标处的字体/字号回填到工具栏下拉框（不触发套格式）。"""
+        self._syncing_fmt = True
+        try:
+            fam = fmt.fontFamily()
+            if fam:
+                i = self.font_family_combo.findText(fam)
+                if i < 0:
+                    low = fam.lower()
+                    for k in range(self.font_family_combo.count()):
+                        if self.font_family_combo.itemText(k).lower() == low:
+                            i = k
+                            break
+                if i >= 0 and i != self.font_family_combo.currentIndex():
+                    self.font_family_combo.setCurrentIndex(i)
+            else:
+                # 未单独设置字体的文字：回填默认字体，避免沿用上一处选区的字体/字号
+                d = self.font_family_combo.findText("微软雅黑")
+                if d < 0:
+                    d = 0
+                if d != self.font_family_combo.currentIndex():
+                    self.font_family_combo.setCurrentIndex(d)
+            sz = fmt.fontPointSize()
+            if sz and sz > 0:
+                j = self.size_combo.findData(int(round(sz)))
+                if j >= 0:
+                    if j != self.size_combo.currentIndex():
+                        self.size_combo.setCurrentIndex(j)
+                elif self.size_combo.isEditable():
+                    txt = str(int(round(sz))) if abs(sz - round(sz)) < 0.05 else ("%.1f" % sz)
+                    if self.size_combo.currentText() != txt:
+                        self.size_combo.setEditText(txt)
+            else:
+                j = self.size_combo.findData(DISPLAY_FONT_DEFAULT)
+                if j < 0:
+                    j = 0
+                if j != self.size_combo.currentIndex():
+                    self.size_combo.setCurrentIndex(j)
+        except Exception:
+            pass
+        finally:
+            self._syncing_fmt = False
+
     def sync_format_buttons(self):
-        """选中文字时同步工具栏按钮状态；格式刷开启时自动套用格式"""
+        """选中文字时同步工具栏按钮/字体/字号状态；格式刷开启时自动套用格式"""
         if self.loading: return
-        fmt = self.content.textCursor().charFormat()
-        self.fmtBtnBold.setChecked(fmt.fontWeight() >= QFont.Bold)
-        self.fmtBtnItalic.setChecked(fmt.fontItalic())
-        self.fmtBtnUnderline.setChecked(fmt.fontUnderline())
+        cursor = self.content.textCursor()
+        fmt = cursor.charFormat()
+        try:
+            self.fmtBtnBold.setChecked(fmt.fontWeight() >= QFont.Bold)
+            self.fmtBtnItalic.setChecked(fmt.fontItalic())
+            self.fmtBtnUnderline.setChecked(fmt.fontUnderline())
+            self._sync_font_combos(fmt)
+        except Exception:
+            pass
         # 格式刷：选中目标文字后立即套用并关闭
-        if self.brush_btn.isChecked() and self.content.textCursor().hasSelection():
-            cursor = self.content.textCursor()
+        if self.brush_btn.isChecked() and cursor.hasSelection():
             cursor.mergeCharFormat(self.brush_format or QTextCharFormat())
             self.content.setTextCursor(cursor)
             self.brush_btn.setChecked(False)
@@ -2423,7 +2649,8 @@ class MainWindow(QMainWindow):
         self.fmt_bar = QWidget(); self.fmt_bar.setObjectName("fmtBar")
         fmt_bar = self.fmt_bar
         fbl = QHBoxLayout(fmt_bar); fbl.setContentsMargins(2, 2, 2, 2); fbl.setSpacing(4)
-        # ---- 正文显示字体：整个内容区的字体类型与大小（区别于选区格式） ----
+        # ---- 字体 / 字号：作用于所选文字（无选区时作用于之后输入的文字） ----
+        # 不再整篇生效：选中哪段文字就只改哪段，其余文字的字体与颜色保持不变。
         self.font_family_combo = QComboBox(); self.font_family_combo.setObjectName("fmtCombo")
         preferred = ["微软雅黑", "宋体", "黑体", "楷体", "仿宋", "等线",
                      "Arial", "Calibri", "Consolas", "Times New Roman"]
@@ -2438,28 +2665,36 @@ class MainWindow(QMainWindow):
         for f in seen:
             self.font_family_combo.addItem(f)
         self.font_family_combo.setCurrentIndex(0)
-        self.font_family_combo.currentTextChanged.connect(self.on_display_font_changed)
-        self.font_family_combo.setToolTip("正文显示字体：作用于整个内容区")
+        self.font_family_combo.currentTextChanged.connect(self.on_font_family_changed)
+        # 再次点选当前已显示的字体也要生效（currentTextChanged 同值时不触发）
+        self.font_family_combo.activated[int].connect(
+            lambda idx: self.on_font_family_changed(self.font_family_combo.itemText(idx)))
+        self.font_family_combo.setToolTip("字体：只作用于选中的文字；未选中时作用于之后输入的文字")
+        self.font_family_combo.setMinimumWidth(116)
         fbl.addWidget(self.font_family_combo)
         self.display_size_combo = QComboBox(); self.display_size_combo.setObjectName("fmtCombo")
-        for s in DISPLAY_FONT_SIZES:
+        self.display_size_combo.setEditable(True)
+        sizes = sorted(set(DISPLAY_FONT_SIZES + [8, 9, 10, 15, 24, 28, 32, 36, 40, 48, 56, 64, 72]))
+        for s in sizes:
             self.display_size_combo.addItem(str(s), s)
         try:
-            idx = DISPLAY_FONT_SIZES.index(DISPLAY_FONT_DEFAULT)
+            idx = sizes.index(DISPLAY_FONT_DEFAULT)
         except ValueError:
-            idx = 2
+            idx = max(0, sizes.index(14) if 14 in sizes else 0)
         self.display_size_combo.setCurrentIndex(idx)
-        self.display_size_combo.currentIndexChanged.connect(self.on_display_font_changed)
-        self.display_size_combo.setToolTip("正文显示字号：作用于整个内容区")
-        fbl.addWidget(self.display_size_combo); fbl.addSpacing(6)
-        # ---- 选区格式：字号 / 加粗 / 斜体 / 下划线 ----
-        self.size_combo = QComboBox(); self.size_combo.setObjectName("fmtCombo")
-        self.size_combo.setEditable(False)
-        for s in [10, 12, 14, 16, 18, 20, 24, 28, 32]:
-            self.size_combo.addItem(str(s), s)
-        self.size_combo.setCurrentIndex(2)
+        self.size_combo = self.display_size_combo   # 兼容旧引用：同一字号下拉框
         self.size_combo.currentIndexChanged.connect(self.on_font_size)
-        fbl.addWidget(self.size_combo); fbl.addSpacing(6)
+        # 再次点选同一字号也要生效（例如光标处显示 14 时仍选择 14 号）
+        self.size_combo.activated[int].connect(lambda idx: self.on_font_size())
+        try:
+            from PyQt5.QtGui import QIntValidator
+            self.size_combo.setValidator(QIntValidator(6, 400, self.size_combo))
+            self.size_combo.lineEdit().editingFinished.connect(self._on_custom_size_entered)
+        except Exception:
+            pass
+        self.display_size_combo.setToolTip("字号：只作用于选中的文字；未选中时作用于之后输入的文字（可直接输入自定义字号）")
+        self.display_size_combo.setMinimumWidth(64)
+        fbl.addWidget(self.display_size_combo); fbl.addSpacing(6)
         for text, tip, fn, name in [
             ("B", "加粗 (Ctrl+B)", self.toggle_bold, "fmtBtnBold"),
             ("I", "斜体 (Ctrl+I)", self.toggle_italic, "fmtBtnItalic"),
@@ -2498,6 +2733,11 @@ class MainWindow(QMainWindow):
         self.img_btn.setToolTip("插入图片：从本地选择图片（也可直接 Ctrl+V 粘贴截图，或把图片拖进正文）")
         self.img_btn.clicked.connect(self.insert_image_dialog)
         fbl.addWidget(self.img_btn)
+        self.table_btn = QPushButton("▦ 表格"); self.table_btn.setObjectName("fmtTable")
+        self.table_btn.setToolTip("插入自定义表格：可选择行列数与宽度模式（适应窗口 / 按内容调整）；"
+                                  "右键表格可切换模式、增删行列")
+        self.table_btn.clicked.connect(self.insert_table_dialog)
+        fbl.addWidget(self.table_btn)
         fbl.addStretch(1)
         il.addWidget(fmt_bar)
 
@@ -2590,6 +2830,7 @@ class MainWindow(QMainWindow):
             ("全选", lambda: self.content.selectAll(), "Ctrl+A"),
             "-",
             ("插入图片…", self.insert_image_dialog, "Ctrl+Shift+G"),
+            ("插入表格…", self.insert_table_dialog, "Ctrl+Shift+T"),
             ("清除格式", self.clear_format),
         ])
         view_menu = add_menu("视图", [
@@ -2942,6 +3183,252 @@ class MainWindow(QMainWindow):
         self.content.setTextCursor(cur)
         self.content.setFocus()
 
+    # ---------- 表格：插入 / 两种宽度模式 / 行列增删 ----------
+    # 模式一 fit（适应窗口宽度）：表格宽 100%，各列等分百分比，窗口缩放时自动跟随；
+    # 模式二 content（按内容调整）：表格与列宽都按单元格文字自动伸缩。
+    # 两种模式都会随 Qt 的 toHtml → setHtml 原样恢复（width="100%" / 无固定宽度）。
+    def _table_mode_format(self, base, cols, mode):
+        try:
+            f = QTextTableFormat(base)
+        except Exception:
+            f = QTextTableFormat()
+        cols = max(1, int(cols or 1))
+        if mode == "fit":
+            f.setWidth(QTextLength(QTextLength.PercentageLength, 100))
+            f.setColumnWidthConstraints(
+                [QTextLength(QTextLength.PercentageLength, 100.0 / cols)] * cols)
+        else:
+            f.setWidth(QTextLength(QTextLength.VariableLength, 0))
+            f.setColumnWidthConstraints(
+                [QTextLength(QTextLength.VariableLength, 0)] * cols)
+        return f
+
+    def _table_mode_of(self, table):
+        try:
+            w = table.format().width()
+            if w.type() == QTextLength.PercentageLength and w.rawValue() >= 99:
+                return "fit"
+        except Exception:
+            pass
+        return "content"
+
+    def insert_table_dialog(self):
+        """工具栏 / 菜单：弹出插入表格对话框（自定义行列 + 宽度模式）。"""
+        if not hasattr(self, "content"):
+            return
+        self._ensure_edit_mode()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("插入表格")
+        dlg.setStyleSheet(STYLE)
+        v = QVBoxLayout(dlg); v.setSpacing(10)
+        tip = QLabel("自定义表格：设置行数与列数，并选择表格宽度模式（插入后也可在表格上右键随时切换 / 增删行列）。")
+        tip.setWordWrap(True)
+        v.addWidget(tip)
+        form = QGridLayout(); form.setHorizontalSpacing(10); form.setVerticalSpacing(8)
+        form.addWidget(QLabel("行数："), 0, 0)
+        rows_spin = QSpinBox(); rows_spin.setRange(1, 100); rows_spin.setValue(3)
+        form.addWidget(rows_spin, 0, 1)
+        form.addWidget(QLabel("列数："), 0, 2)
+        cols_spin = QSpinBox(); cols_spin.setRange(1, 30); cols_spin.setValue(3)
+        form.addWidget(cols_spin, 0, 3)
+        form.addWidget(QLabel("宽度模式："), 1, 0)
+        mode_combo = QComboBox()
+        mode_combo.addItem("适应窗口宽度（随窗口大小自动调整）", "fit")
+        mode_combo.addItem("按内容调整（列宽随单元格内容自动调整）", "content")
+        form.addWidget(mode_combo, 1, 1, 1, 3)
+        header_chk = QCheckBox("首行作为表头（加粗并加底色）")
+        header_chk.setChecked(True)
+        form.addWidget(header_chk, 2, 0, 1, 4)
+        v.addLayout(form)
+        btns = QHBoxLayout(); btns.addStretch(1)
+        okb = QPushButton("插入"); okb.setObjectName("modeBtn"); okb.setDefault(True)
+        okb.clicked.connect(dlg.accept)
+        cb = QPushButton("取消"); cb.setObjectName("modeBtn"); cb.clicked.connect(dlg.reject)
+        btns.addWidget(okb); btns.addWidget(cb)
+        v.addLayout(btns)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        self.insert_table(rows_spin.value(), cols_spin.value(),
+                          mode=mode_combo.currentData() or "fit",
+                          header=header_chk.isChecked())
+
+    def insert_table(self, rows, cols, mode="fit", header=True):
+        """在光标处插入表格（Markdown 模式插入管道表格源码，富文本模式插入真表格）。"""
+        if not hasattr(self, "content"):
+            return
+        rows = max(1, min(int(rows or 1), 200))
+        cols = max(1, min(int(cols or 1), 40))
+        if self.view_mode == "preview":
+            self.set_view_mode("edit")
+        if self.md_mode and MD_AVAILABLE:
+            lines = []
+            if header:
+                lines.append("| " + " | ".join("列%d" % (c + 1) for c in range(cols)) + " |")
+            else:
+                lines.append("| " + " | ".join("  " for _ in range(cols)) + " |")
+            lines.append("| " + " | ".join("---" for _ in range(cols)) + " |")
+            for _ in range(max(0, rows - 1)):
+                lines.append("| " + " | ".join("  " for _ in range(cols)) + " |")
+            cur = self.content.textCursor()
+            prefix = "" if cur.atBlockStart() else "\n"
+            suffix = "" if cur.atBlockEnd() else "\n"
+            cur.insertText(prefix + "\n".join(lines) + suffix)
+            self.content.setTextCursor(cur)
+            self.content.setFocus()
+            return
+        cur = self.content.textCursor()
+        fmt = QTextTableFormat()
+        fmt.setBorder(1)
+        fmt.setCellPadding(5)
+        fmt.setCellSpacing(0)
+        fmt.setMargin(2)
+        fmt = self._table_mode_format(fmt, cols, mode)
+        try:
+            table = cur.insertTable(rows, cols, fmt)
+        except Exception as e:
+            QMessageBox.warning(self, "提示", "插入表格失败：%s" % e)
+            return
+        # 部分 Qt 版本 insertTable 会重置列宽约束，插入后再确认一次模式
+        try:
+            table.setFormat(self._table_mode_format(table.format(), cols, mode))
+        except Exception:
+            pass
+        if header:
+            try:
+                pal = self._md_palette()
+                bg = QColor(pal.get("hover", "#f3ece4")); bg.setAlpha(255)
+                for c in range(cols):
+                    cell = table.cellAt(0, c)
+                    cf = QTextTableCellFormat()
+                    cf.setBackground(bg)
+                    cell.setFormat(cf)
+                    cc = cell.firstCursorPosition()
+                    bf = QTextCharFormat()
+                    bf.setFontWeight(QFont.Bold)
+                    cc.setBlockCharFormat(bf)
+            except Exception:
+                pass
+        try:
+            self.content.setTextCursor(table.cellAt(0, 0).firstCursorPosition())
+        except Exception:
+            pass
+        self._dirty = True
+        self._content_dirty = True
+        self.schedule_save()
+        self.content.setFocus()
+
+    def _table_pos_at(self, pos):
+        """光标/点击位置所在表格的起始位置；不在表格里返回 -1。"""
+        try:
+            doc = self.content.document()
+            cur = QTextCursor(doc)
+            cur.setPosition(max(0, min(int(pos), max(0, doc.characterCount() - 1))))
+            tbl = cur.currentTable()
+            if tbl is not None:
+                return tbl.firstPosition()
+        except Exception:
+            pass
+        return -1
+
+    def _table_by_pos(self, table_pos):
+        try:
+            doc = self.content.document()
+            cur = QTextCursor(doc)
+            cur.setPosition(max(0, int(table_pos)))
+            return cur.currentTable()
+        except Exception:
+            return None
+
+    def set_table_mode(self, table_pos, mode):
+        """切换表格宽度模式：fit=适应窗口宽度 / content=按单元格内容调整。"""
+        tbl = self._table_by_pos(table_pos)
+        if tbl is None:
+            return
+        mode = "fit" if mode == "fit" else "content"
+        try:
+            tbl.setFormat(self._table_mode_format(tbl.format(), tbl.columns(), mode))
+        except Exception:
+            return
+        self._dirty = True
+        self._content_dirty = True
+        self.schedule_save()
+        self.save_state.setText("表格宽度：%s" % ("适应窗口" if mode == "fit" else "按内容调整"))
+
+    def _edit_table(self, table_pos, action, row=None, col=None):
+        """表格行列操作：add_row_below / add_row_above / add_col_right /
+        add_col_left / del_row / del_col / del_table。"""
+        tbl = self._table_by_pos(table_pos)
+        if tbl is None:
+            return
+        doc = self.content.document()
+        mode = self._table_mode_of(tbl)
+        if row is None or col is None:
+            cur_pos = self.content.textCursor().position()
+            cur = QTextCursor(doc)
+            cur.setPosition(max(0, min(cur_pos, max(0, doc.characterCount() - 1))))
+            cell = None
+            try:
+                cell = tbl.cellAt(cur)
+                if not cell.isValid():
+                    cell = None
+            except Exception:
+                cell = None
+            row = cell.row() if cell is not None else 0
+            col = cell.column() if cell is not None else 0
+        row = max(0, min(int(row), tbl.rows() - 1))
+        col = max(0, min(int(col), tbl.columns() - 1))
+        rows, cols = tbl.rows(), tbl.columns()
+        anchor_pos = -1
+        try:
+            if action == "add_row_below":
+                tbl.insertRows(row + 1, 1)
+            elif action == "add_row_above":
+                tbl.insertRows(row, 1)
+            elif action == "add_col_right":
+                tbl.insertColumns(col + 1, 1)
+            elif action == "add_col_left":
+                tbl.insertColumns(col, 1)
+            elif action == "del_row":
+                if rows <= 1:
+                    action = "del_table"
+                else:
+                    tbl.removeRows(row, 1)
+            elif action == "del_col":
+                if cols <= 1:
+                    action = "del_table"
+                else:
+                    tbl.removeColumns(col, 1)
+            if action == "del_table":
+                # 整表删除：从表格起始位置选到末尾后删除（不破坏表格前后段落）
+                c = QTextCursor(doc)
+                c.setPosition(tbl.firstPosition())
+                c.setPosition(tbl.lastPosition() + 1, QTextCursor.KeepAnchor)
+                c.removeSelectedText()
+                anchor_pos = -1
+            else:
+                # 行列数变化后按原模式重设列宽约束（适应窗口重新等分 / 内容模式保持自动）
+                try:
+                    tbl.setFormat(self._table_mode_format(tbl.format(), tbl.columns(), mode))
+                except Exception:
+                    pass
+                r2 = min(row, tbl.rows() - 1)
+                c2 = min(col, tbl.columns() - 1)
+                anchor_pos = tbl.cellAt(max(0, r2), max(0, c2)).firstCursorPosition().position()
+        except Exception as e:
+            QMessageBox.warning(self, "提示", "表格操作失败：%s" % e)
+            return
+        if anchor_pos >= 0:
+            try:
+                cc = QTextCursor(doc)
+                cc.setPosition(anchor_pos)
+                self.content.setTextCursor(cc)
+            except Exception:
+                pass
+        self._dirty = True
+        self._content_dirty = True
+        self.schedule_save()
+        self.content.setFocus()
+
     # ---------- 图片：插入 / 粘贴 / 另存为 ----------
     def _img_max_width(self):
         """正文允许的图片最大显示宽度（随窗口自适应，避免撑出横向滚动条）。"""
@@ -3098,7 +3585,54 @@ class MainWindow(QMainWindow):
             "剪贴板里没有图片。\n\n截图或复制图片后，直接在正文里按 Ctrl+V 即可粘贴。")
 
     def _content_menu_hook(self, menu, cursor):
-        """正文右键菜单：光标在图片上时追加图片操作。"""
+        """正文右键菜单：在表格里追加「宽度模式 / 行列增删」，在图片上追加图片操作。"""
+        if cursor is None:
+            return
+        if self.view_mode != "preview":
+            table_pos = self._table_pos_at(cursor.position())
+            if table_pos >= 0:
+                tbl = self._table_by_pos(table_pos)
+                mode = self._table_mode_of(tbl) if tbl is not None else "fit"
+                row = col = 0
+                try:
+                    cc = QTextCursor(self.content.document())
+                    cc.setPosition(cursor.position())
+                    cell = tbl.cellAt(cc)
+                    if cell.isValid():
+                        row, col = cell.row(), cell.column()
+                except Exception:
+                    pass
+                menu.addSeparator()
+                sub = menu.addMenu("表格宽度模式")
+                a_fit = sub.addAction("适应窗口宽度（随窗口自动伸缩）")
+                a_fit.setCheckable(True); a_fit.setChecked(mode == "fit")
+                a_fit.triggered.connect(
+                    lambda checked=False, p=table_pos: self.set_table_mode(p, "fit"))
+                a_cnt = sub.addAction("按内容调整（列宽随单元格内容）")
+                a_cnt.setCheckable(True); a_cnt.setChecked(mode == "content")
+                a_cnt.triggered.connect(
+                    lambda checked=False, p=table_pos: self.set_table_mode(p, "content"))
+                menu.addSeparator()
+                for label, act in [
+                    ("在上方插入行", "add_row_above"),
+                    ("在下方插入行", "add_row_below"),
+                    ("在左侧插入列", "add_col_left"),
+                    ("在右侧插入列", "add_col_right"),
+                ]:
+                    a = menu.addAction(label)
+                    a.triggered.connect(
+                        lambda checked=False, p=table_pos, act=act, r=row, c=col:
+                        self._edit_table(p, act, r, c))
+                menu.addSeparator()
+                for label, act in [
+                    ("删除当前行", "del_row"),
+                    ("删除当前列", "del_col"),
+                    ("删除整个表格", "del_table"),
+                ]:
+                    a = menu.addAction(label)
+                    a.triggered.connect(
+                        lambda checked=False, p=table_pos, act=act, r=row, c=col:
+                        self._edit_table(p, act, r, c))
         if not IMG_AVAILABLE:
             return
         fmt, pos = image_format_at(self.content.document(), cursor.position())
@@ -3511,6 +4045,20 @@ class MainWindow(QMainWindow):
         self.title_edit.setText(data.get("title", ""))
         self.tags_edit.setText(data.get("tags", ""))
         html_text = html_store.unpack(data.get("content_html") or "")
+        repaired = False
+        if IMG_AVAILABLE and isinstance(data, dict) and data:
+            # 打开时顺手修复历史数据里内嵌 data:image（落盘为 图片/xxx）
+            # 及旧版导入损坏的图片文档（用原文件/原始 base64 恢复显示）
+            try:
+                ext = (data.get("ext") or "").lower()
+                is_img = bool(data.get("img")) or bool(
+                    ext and image_support.is_image_file("x" + ext))
+                if is_img or "data:image" in html_text.lower():
+                    if repair_embedded_images_in_data(data):
+                        html_text = html_store.unpack(data.get("content_html") or "")
+                        repaired = True
+            except Exception:
+                pass
         if html_text:
             self.content.setHtml(html_text)
         else:
@@ -3525,6 +4073,14 @@ class MainWindow(QMainWindow):
         self.loading = False
         # 刚加载完的节点是「干净」的，清掉脏标记，避免下次保存无谓地写盘
         self._dirty = self._content_dirty = False
+        if repaired:
+            try:
+                store = self.diary_tree if self.current_module == "diary" else self.doc_tree
+                if store:
+                    store.mark_dirty()
+                    store.save()
+            except Exception:
+                pass
         # Markdown：自动识别（.md 后缀 / 明确的 Markdown 结构 / 上次手动选择）
         self.md_source = None
         self._sync_md_state(data)
@@ -3709,13 +4265,14 @@ class MainWindow(QMainWindow):
         parent_id = parent_id or self._current_folder(browser, tree)
         if items is None:
             paths, _ = QFileDialog.getOpenFileNames(self, "导入文件（可多选）", "",
-                "支持的文件 (*.txt *.md *.html *.docx *.xlsx *.pdf *.png *.jpg *.jpeg *.gif *.bmp *.webp);;所有文件 (*)")
+                "支持的文件 (*.txt *.md *.html *.docx *.xlsx *.pdf *.png *.jpg *.jpeg *.jfif *.gif *.bmp *.webp *.tif *.tiff *.ico *.svg);;所有文件 (*)")
             if not paths:
                 return
             items = [(p, parent_id) for p in paths]
         if not items:
             return
         ok_n, last, external, truncated = 0, None, 0, 0
+        failed_imgs = []       # 无法解码的图片文件（明确提示，不再静默跳过）
         pdf_info = []          # PDF 导入的解析摘要（页数/表格/OCR）
         cancelled = False
         with SS.StreamTask(self, "正在导入文件", label="准备中…") as st:
@@ -3728,6 +4285,7 @@ class MainWindow(QMainWindow):
                     if IMG_AVAILABLE and image_support.is_image_file(path):
                         rec = self._image_node_record(path)
                         if rec is None:
+                            failed_imgs.append(os.path.basename(path))
                             continue
                         last = tree.add(rec["title"], "doc", target_parent, rec)
                         ok_n += 1
@@ -3741,6 +4299,8 @@ class MainWindow(QMainWindow):
                         "orig_b64": b64, "readonly": info["readonly"],
                         "ext": ext,
                     }
+                    if info.get("img"):
+                        rec["img"] = True
                     if info.get("md"):
                         rec["md"] = True
                     if info.get("truncated"):
@@ -3792,6 +4352,10 @@ class MainWindow(QMainWindow):
         if truncated:
             msg += ("\n\n其中 %d 个文件内容过大，界面仅显示前约 500 KB，"
                     "完整文件可用「导出原始文件」获取。" % truncated)
+        if failed_imgs:
+            msg += ("\n\n以下 %d 个图片文件无法识别或已损坏，未能导入：\n%s"
+                    % (len(failed_imgs), "、".join(failed_imgs[:6])
+                       + ("…" if len(failed_imgs) > 6 else "")))
         QMessageBox.information(self, "完成", msg)
 
     def import_folder_to_tree(self, parent_id=None, tree=None, browser=None):
@@ -4087,13 +4651,28 @@ class MainWindow(QMainWindow):
                 continue
             changed = False
             for n in list(st.nodes.values()):
-                d = n.data or {}
+                if not isinstance(n.data, dict):
+                    continue
+                d = n.data
                 h = d.get("content_html")
                 if (isinstance(h, str) and len(h) >= html_store.HTML_PACK_LIMIT
                         and not html_store.is_packed(h)):
                     try:
                         d["content_html"] = html_store.pack(h)
                         changed = True
+                    except Exception:
+                        pass
+                # 历史图片文档修复：内嵌 data:image / 截断损坏的图片正文落盘恢复
+                if IMG_AVAILABLE:
+                    try:
+                        ext = (d.get("ext") or "").lower()
+                        raw_h = d.get("content_html") or ""
+                        is_img = bool(d.get("img")) or bool(
+                            ext and image_support.is_image_file("x" + ext))
+                        plain_data_img = (not html_store.is_packed(raw_h)
+                                          and "data:image" in raw_h.lower())
+                        if (is_img or plain_data_img) and repair_embedded_images_in_data(d):
+                            changed = True
                     except Exception:
                         pass
                 b = d.get("orig_b64") or ""

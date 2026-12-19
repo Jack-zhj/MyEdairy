@@ -8,7 +8,7 @@ Unicode true
 
 ; ==================== 基本信息 ====================
 Name "记事本"
-OutFile "..\记事本_安装包_v2.1.exe"
+OutFile "..\记事本_安装包_v2.2.exe"
 ; 固定唯一路径，不读旧注册表、不找 D:\日记本
 InstallDir "D:\release\MyEdairy"
 RequestExecutionLevel admin
