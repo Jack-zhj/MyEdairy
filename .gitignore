@@ -1,0 +1,21 @@
+# 运行数据、用户隐私备份（绝不入库）
+Data/
+Papers/
+Skins/
+Config.ini
+.tmp/
+.MyEdairy_Work_*/
+.workbuddy/
+source/Data/
+source/Data明文_整改前备份/
+source/旧交付备份/
+source/迁移前快照_20261125_2/
+source/演示图片/
+source/旧版日记目录.json
+
+# 构建产物与缓存
+source/build/
+source/dist/
+**/__pycache__/
+*.pyc
+*.exe
