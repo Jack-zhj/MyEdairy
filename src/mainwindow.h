@@ -1,0 +1,306 @@
+#ifndef NOTEPAD_MAINWINDOW_H
+#define NOTEPAD_MAINWINDOW_H
+
+#include <QJsonObject>
+#include <QList>
+#include <QMainWindow>
+#include <QPointer>
+#include <QString>
+#include <QTextCharFormat>
+
+class QComboBox;
+class QObject;
+class QThread;
+class QLabel;
+class QLineEdit;
+class QListWidget;
+class QMenu;
+class QPushButton;
+class QStackedWidget;
+class QSystemTrayIcon;
+class QTimer;
+class QTreeWidget;
+class QTreeWidgetItem;
+class QVBoxLayout;
+class CalendarPanel;
+class RichTextEdit;
+class TitleBar;
+class TreeStore;
+struct TreeNode;
+class QTextCharFormat;
+class QResizeEvent;
+
+struct AppPaths {
+    QString appDir;      // 程序所在目录（Config.ini、Data、Skins）
+    QString dataDir;     // 加密仓库目录（appDir/Data）
+    QString workDir;     // 运行时明文工作目录（安装目录之外，退出时清除）
+    QString iniPath;     // Config.ini
+    QString vaultPath;   // 当前加密仓库 .data
+};
+
+class MainWindow : public QMainWindow {
+    Q_OBJECT
+public:
+    MainWindow(const AppPaths &paths, const QJsonObject &account,
+               const QString &password, QWidget *parent = nullptr);
+    ~MainWindow() override;
+
+    // 退出前：保存当前内容 → 加密写回仓库 → 清除明文
+    void shutdown();
+
+protected:
+    void closeEvent(QCloseEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
+    bool eventFilter(QObject *obj, QEvent *ev) override;
+
+private:
+    // ---------------- 界面构建
+    void buildUi();
+    void applyResponsiveLayout();
+    void buildMenuBar(QVBoxLayout *rootLay);
+    QWidget *buildHomePage();
+    QWidget *buildEditorWorkspace();
+    QWidget *buildSearchPage();
+    QWidget *buildSettingsPage();
+    QWidget *buildDiarySidebar();
+    QWidget *buildDocSidebar();
+    QWidget *buildFormatBar(QWidget *parent);
+    QWidget *buildEditorHeader(QWidget *parent);
+
+    // ---------------- 主题与配置
+    void loadUiConfig();
+    void saveUiConfig();
+    void applyTheme(const QString &key, bool persist = true);
+    void applyFontSize(int size, bool persist = true);
+
+    // ---------------- 数据与保存
+    void loadStores();
+    void scheduleSave();
+    void onEditorModified();
+    void saveCurrentNode();
+    void saveCurrentNodeForPreview();
+    bool flushSave();
+    bool commitVault(QString *message = nullptr, bool clearPlain = false);
+    bool commitVaultSync(QString *message = nullptr, bool clearPlain = false);
+    void onVaultWritten(bool ok, const QString &err, bool clearPlain);
+    void showTransientHint(const QString &text);
+    void refreshAllViews();
+    void refreshStats();
+    void refreshCalendarMarks();
+    void updateEditorHeader();
+    void updateWordCount();
+    void refreshHomeDate();
+    void optimizeStoredData();          // 启动整理：压缩超大 HTML、外置超大内嵌附件（兼容旧数据）
+
+    // ---------------- 导航
+    void goModule(const QString &module);
+    void updateNavButtons();
+    void gotoAdjacentDay(int delta);
+    void toggleFocusFullscreen();
+    void lockToTray();
+    void quitApp();
+    void expandActiveTree(bool expand);
+    void refreshCurrentView();
+
+    // ---------------- 树
+    void rebuildTree(bool diary);
+    void fillTreeItem(QTreeWidgetItem *parentItem, TreeStore *store, const QString &parentId,
+                      bool diary, const QString &selectedId, const QString &expandedFilter = QString());
+    void openNodeById(bool diary, const QString &nodeId);
+    void onTreeClicked(bool diary, QTreeWidgetItem *item);
+    QMenu *buildTreeMenu(bool diary, const QPoint &pos);
+    void showTreeMenu(bool diary, const QPoint &pos);
+    void newDiaryForDate(const QDate &date, bool openIt);
+    void newDiaryAction();
+    void newDocAction(bool folder);
+    void createChildNode(bool diary, const QString &parentId, const QString &kind);
+    void selectTreeNode(bool diary, const QString &nodeId);
+    void renameNode(bool diary, const QString &nodeId);
+    void deleteNode(bool diary, const QString &nodeId);
+    void moveNodeDialog(bool diary, const QString &nodeId);
+    void exportNodeDialog(bool diary, const QString &nodeId);
+    void exportFolderTreeDialog();
+    void exportFolderDialog(bool diary, const QString &nodeId);
+    void exportFolderTree(bool diary, const QString &nodeId, const QString &outRootDir);
+    void exportCurrentDocImages();
+    void cleanOrphanImages();
+    void cleanEmbeddedFiles();
+
+    // ---------------- 编辑器
+    void openNode(bool diary, TreeNode *node);
+    void clearEditor();
+    void setEditorReadonly(bool readonly, bool preview);
+    void togglePreview();
+    void enterMarkdownPreview();
+    void leaveMarkdownPreview();
+    void applyCharFormat(const QTextCharFormat &fmt);
+    void formatBold();
+    void formatItalic();
+    void formatUnderline();
+    void chooseTextColor();
+    void chooseBgColor();
+    void clearFormat();
+    void applyFontSizeToSelection(int px);
+    void insertImageDialog();
+    void insertTableDialog();
+    void insertCodeBlockAction();
+    void insertMarkdownTemplate();
+    void insertAtCursor(const QString &plain, const QString &html = QString());
+    void updateFormatButtons();
+    void toggleFormatBrush(bool sticky = false);
+    void pickFormatBrush();
+    void applyFormatBrush();
+    void cancelFormatBrush();
+    bool applyMarkdownInline(const QString &prefix, const QString &suffix);
+    void toggleMarkdownMode();
+    void pasteImageFromClipboard();
+    void printCurrentDocument();
+
+    // ---------------- 搜索
+    void doSearch();
+    void addSearchResult(bool diary, TreeNode *node, int startPos, int len);
+
+    // ---------------- 导入导出与仓库
+    QString prepareImportTarget(bool diary, const QString &targetId, bool *targetIsFile = nullptr);
+    QString ensureImportSubLayer(bool diary, const QString &parentId, const QString &preferredName);
+    void importFilesDialog();
+    void importFilesDialog(bool diary, const QString &targetId);
+    void importFolderDialog();
+    void importFolderDialog(bool diary, const QString &targetId);
+    void exportCurrentDocDialog();
+    void exportNodeToFile(bool diary, const QString &nodeId, const QString &fmt,
+                          const QString &savePath = QString());
+    void exportEncryptedDialog();
+    void importEncryptedDialog();
+    void showVaultInfo();
+    void changePasswordDialog();
+    void showAccountDialog();
+    void copyVaultDialog();
+
+    // ---------------- 工具
+    TreeStore *storeFor(bool diary) const;
+    TreeNode *currentNode() const;
+    bool activeIsDiary() const { return m_module != QStringLiteral("doc"); }
+    const TreeStore *activeStore() const;
+    QString plainTextOf(const QJsonObject &data) const;
+    QString safeFileName(const QString &name) const;
+    void message(const QString &title, const QString &text);
+    bool confirm(const QString &title, const QString &text);
+
+    // ---------------- 成员
+    AppPaths m_paths;
+    QJsonObject m_account;
+    QString m_password;
+
+    QString m_module = QStringLiteral("home");   // home / diary / doc / search / settings
+    QString m_themeKey = QStringLiteral("classic");
+    int m_fontSize = 13;
+    int m_uiVersion = 1;             // 界面配置版本（旧版字号迁移用）
+    bool m_uiConfigDirty = false;
+
+    TreeStore *m_diary = nullptr;
+    TreeStore *m_doc = nullptr;
+    QString m_currentDiaryId;
+    QString m_currentDocId;
+    QString m_editNodeId;            // 编辑器当前承载内容的节点
+    bool m_editNodeIsDiary = true;
+
+    bool m_loading = false;
+    bool m_mdMode = false;       // 当前节点是 Markdown 源码
+    bool m_previewing = false;   // 预览态（只读）
+    bool m_shutdownDone = false;
+    bool m_focusFs = false;      // 专注全屏（隐藏标题栏/菜单/导航/侧栏）
+    bool m_reallyQuit = false;   // 托盘「退出程序」/ 文件→退出 才真正结束进程
+    bool m_editingNode = false;
+    bool m_dirty = false;               // 编辑器/title/标签是否确有未保存修改
+    int m_pendingBold = -1, m_pendingItalic = -1, m_pendingUnderline = -1;
+
+    QTimer *m_saveTimer = nullptr;
+    QTimer *m_vaultTimer = nullptr;
+    QTimer *m_hintTimer = nullptr;
+    QTimer *m_fmtTimer = nullptr;   // 格式按钮状态节流刷新，避免拖选时每像素刷新
+
+    // 异步加密写回：避免 PBKDF2 阻塞 UI 线程导致点击迟钝
+    QThread *m_vaultThread = nullptr;
+    QObject *m_vaultWorker = nullptr;
+    bool m_vaultBusy = false;
+    bool m_vaultPending = false;
+    bool m_vaultClearPending = false;
+    bool m_vaultLastOk = true;
+    QString m_vaultLastError;
+
+    // 外框
+    TitleBar *m_titleBar = nullptr;
+    QWidget *m_menuBar = nullptr;
+    QWidget *m_navBar = nullptr;
+    QStackedWidget *m_stack = nullptr;
+    QList<QWidget *> m_fsHidden;
+    QVector<QPushButton *> m_navButtons;
+    QVector<QPushButton *> m_menuButtons;
+
+    // 首页
+    QLabel *m_homeTitle = nullptr;
+    QLabel *m_homeDate = nullptr;
+    QLabel *m_statDiary = nullptr;
+    QLabel *m_statDoc = nullptr;
+    QLabel *m_statWords = nullptr;
+    QLabel *m_statVault = nullptr;
+    QListWidget *m_recentList = nullptr;
+
+    // 编辑工作区
+    QWidget *m_diarySidebar = nullptr;
+    QWidget *m_docSidebar = nullptr;
+    CalendarPanel *m_calendar = nullptr;
+    QTreeWidget *m_diaryTree = nullptr;
+    QTreeWidget *m_docTree = nullptr;
+    QLineEdit *m_diaryFilter = nullptr;
+    QLineEdit *m_docFilter = nullptr;
+
+    QLabel *m_dateTitle = nullptr;
+    QLabel *m_dateWeek = nullptr;
+    QLabel *m_saveState = nullptr;
+    QLabel *m_wordCount = nullptr;
+    QWidget *m_fmtBar = nullptr;
+    QPushButton *m_boldBtn = nullptr;
+    QPushButton *m_italicBtn = nullptr;
+    QPushButton *m_underlineBtn = nullptr;
+    QPushButton *m_mdBtn = nullptr;
+    QPushButton *m_previewBtn = nullptr;
+    QPushButton *m_brushBtn = nullptr;
+    QComboBox *m_sizeCombo = nullptr;
+    QTextCharFormat m_brushFormat;
+    bool m_brushActive = false;
+    bool m_brushSticky = false;
+    QString m_brushMdPrefix, m_brushMdSuffix;
+
+    QLineEdit *m_titleEdit = nullptr;
+    QWidget *m_metaRow = nullptr;
+    QComboBox *m_moodCombo = nullptr;
+    QLineEdit *m_tagsEdit = nullptr;
+    QPushButton *m_prevDayBtn = nullptr;
+    QPushButton *m_nextDayBtn = nullptr;
+    QPushButton *m_exportBtn = nullptr;
+    RichTextEdit *m_editor = nullptr;
+
+    // 搜索页
+    QLineEdit *m_searchEdit = nullptr;
+    QComboBox *m_searchScope = nullptr;
+    QListWidget *m_searchResults = nullptr;
+    QLabel *m_searchTip = nullptr;
+
+    // 设置页
+    QLabel *m_setAccount = nullptr;
+    QLabel *m_setVault = nullptr;
+    QLabel *m_setThemeInfo = nullptr;
+    QComboBox *m_themeCombo = nullptr;
+    QComboBox *m_fontCombo = nullptr;
+
+    // 响应式尺寸（随窗口宽度调整）
+    int m_sidebarWidth = 272;
+    int m_navWidth = 60;
+    int m_layoutTier = -1;
+
+    QSystemTrayIcon *m_tray = nullptr;
+};
+
+#endif // NOTEPAD_MAINWINDOW_H

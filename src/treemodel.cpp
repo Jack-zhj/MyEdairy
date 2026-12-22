@@ -1,0 +1,397 @@
+#include "treemodel.h"
+#include "crypto.h"
+#include "htmlstore.h"
+
+#include <QDateTime>
+#include <QSet>
+#include <QFile>
+#include <QJsonDocument>
+#include <QSaveFile>
+#include <algorithm>
+#include <functional>
+
+namespace {
+
+QString newId(const QString &prefix)
+{
+    return prefix + "_" + QString::fromLatin1(Crypto::randomBytes(8).toHex());
+}
+
+QString baseName(const QString &n)
+{
+    int slash = n.lastIndexOf('/');
+    return slash >= 0 ? n.mid(slash + 1) : n;
+}
+
+QString suffixOf(const QString &n)
+{
+    int dot = n.lastIndexOf('.');
+    int slash = n.lastIndexOf('/');
+    return (dot > slash + 1) ? n.mid(dot) : QString();
+}
+
+QString stemOf(const QString &n)
+{
+    int dot = n.lastIndexOf('.');
+    int slash = n.lastIndexOf('/');
+    if (dot > slash + 1)
+        return n.left(dot);
+    return n;
+}
+
+} // namespace
+
+QJsonObject TreeNode::toDict() const
+{
+    QJsonObject o;
+    o.insert("id", id);
+    o.insert("name", name);
+    o.insert("kind", kind);
+    if (parent.isEmpty())
+        o.insert("parent", QJsonValue::Null);
+    else
+        o.insert("parent", parent);
+    o.insert("data", data);
+    o.insert("createdAt", (double)createdAt);
+    o.insert("updatedAt", (double)updatedAt);
+    return o;
+}
+
+TreeNode TreeNode::fromDict(const QJsonObject &d)
+{
+    TreeNode n;
+    n.id = d.value("id").toString();
+    n.name = d.value("name").toString();
+    n.kind = d.value("kind").toString(QStringLiteral("folder"));
+    if (d.value("parent").isString())
+        n.parent = d.value("parent").toString();
+    n.data = d.value("data").toObject();
+    n.createdAt = (qint64)d.value("createdAt").toDouble();
+    n.updatedAt = (qint64)d.value("updatedAt").toDouble();
+    return n;
+}
+
+TreeStore::TreeStore(const QString &path_, const QString &rootName)
+    : path(path_)
+{
+    load(rootName);
+}
+
+void TreeStore::load(const QString &rootName)
+{
+    QFile f(path);
+    if (f.open(QIODevice::ReadOnly)) {
+        QJsonParseError pe;
+        QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &pe);
+        if (pe.error == QJsonParseError::NoError && doc.isObject()) {
+            QJsonObject obj = doc.object();
+            QJsonObject ns = obj.value("nodes").toObject();
+            for (auto it = ns.begin(); it != ns.end(); ++it) {
+                TreeNode n = TreeNode::fromDict(it.value().toObject());
+                if (n.id.isEmpty())
+                    n.id = it.key();
+                nodes.insert(it.key(), n);
+            }
+            root = obj.value("root").toString();
+            if (nodes.contains(root))
+                return;
+            nodes.clear();
+        }
+    }
+    root = newId("root");
+    TreeNode r;
+    r.id = root;
+    r.name = rootName;
+    r.kind = QStringLiteral("folder");
+    r.createdAt = r.updatedAt = QDateTime::currentMSecsSinceEpoch();
+    nodes.insert(root, r);
+    dirty = true;
+}
+
+bool TreeStore::save(bool force, bool fsync)
+{
+    Q_UNUSED(fsync);
+    if (!force && !dirty)
+        return false;
+    QJsonObject ns;
+    for (auto it = nodes.constBegin(); it != nodes.constEnd(); ++it)
+        ns.insert(it.key(), it.value().toDict());
+    QJsonObject obj;
+    obj.insert("root", root);
+    obj.insert("nodes", ns);
+    QByteArray raw = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+
+    QSaveFile out(path);
+    out.setDirectWriteFallback(true);
+    if (!out.open(QIODevice::WriteOnly))
+        return false;
+    out.write(raw);
+    if (!out.commit())
+        return false;
+    dirty = false;
+    return true;
+}
+
+TreeNode *TreeStore::get(const QString &id)
+{
+    auto it = nodes.find(id);
+    return it == nodes.end() ? nullptr : &it.value();
+}
+
+const TreeNode *TreeStore::get(const QString &id) const
+{
+    auto it = nodes.find(id);
+    return it == nodes.constEnd() ? nullptr : &it.value();
+}
+
+QString TreeStore::parentOf(const TreeNode *n) const
+{
+    if (n && nodes.contains(n->parent))
+        return n->parent;
+    return root;
+}
+
+QVector<TreeNode *> TreeStore::children(const QString &parentId, const QStringList &kinds)
+{
+    QVector<TreeNode *> items;
+    for (auto it = nodes.begin(); it != nodes.end(); ++it) {
+        TreeNode *n = &it.value();
+        if (n->id == root)
+            continue;
+        if (parentOf(n) != parentId)
+            continue;
+        if (!kinds.isEmpty() && !kinds.contains(n->kind))
+            continue;
+        items.append(n);
+    }
+    std::sort(items.begin(), items.end(), [](const TreeNode *a, const TreeNode *b) {
+        int fa = a->kind == "folder" ? 0 : 1;
+        int fb = b->kind == "folder" ? 0 : 1;
+        if (fa != fb) return fa < fb;
+        if (a->kind == "diary" && b->kind == "diary") {
+            // 日记按日期逆序（最新在前），与 Python _sort_key 的字符反转等价
+            if (a->name != b->name) return a->name > b->name;
+            return a->id < b->id;
+        }
+        QString ka = a->name.toLower();
+        QString kb = b->name.toLower();
+        if (ka != kb) return ka < kb;
+        return a->id < b->id;
+    });
+    return items;
+}
+
+QVector<TreeNode *> TreeStore::allDescendants(const QString &id)
+{
+    QVector<TreeNode *> out;
+    std::function<void(const QString &)> walk = [&](const QString &pid) {
+        for (TreeNode *c : children(pid)) {
+            out.append(c);
+            walk(c->id);
+        }
+    };
+    walk(id);
+    return out;
+}
+
+QStringList TreeStore::pathOf(const QString &id)
+{
+    QStringList parts;
+    TreeNode *cur = get(id);
+    QSet<QString> seen;
+    while (cur && !seen.contains(cur->id)) {
+        seen.insert(cur->id);
+        parts.append(cur->name);
+        if (cur->parent.isEmpty())
+            break;
+        cur = get(cur->parent);
+    }
+    std::reverse(parts.begin(), parts.end());
+    return parts;
+}
+
+bool TreeStore::isDescendant(const QString &nodeId, const QString &ancestorId)
+{
+    TreeNode *cur = get(nodeId);
+    QSet<QString> seen;
+    while (cur && !cur->parent.isEmpty() && !seen.contains(cur->id)) {
+        seen.insert(cur->id);
+        if (cur->parent == ancestorId)
+            return true;
+        cur = get(cur->parent);
+    }
+    return false;
+}
+
+TreeNode *TreeStore::findByParentName(const QString &name, const QString &kind, const QString &parentId)
+{
+    for (auto it = nodes.begin(); it != nodes.end(); ++it) {
+        TreeNode *n = &it.value();
+        if (n->name != name)
+            continue;
+        if (!kind.isEmpty() && n->kind != kind)
+            continue;
+        if (parentId.isEmpty() || parentOf(n) == parentId)
+            return n;
+    }
+    return nullptr;
+}
+
+TreeNode *TreeStore::add(const QString &name, const QString &kind, const QString &parentId,
+                         const QJsonObject &dataIn, const QString &nodeId)
+{
+    QString pid = parentId.isEmpty() ? root : parentId;
+    if (!nodes.contains(pid))
+        pid = root;
+    QString nid = nodeId.isEmpty() ? newId(kind.left(1)) : nodeId;
+    QJsonObject data = dataIn;
+    if (data.contains("content_html") && data.value("content_html").isString()) {
+        QString h = data.value("content_html").toString();
+        if (!h.isEmpty())
+            data["content_html"] = HtmlStore::pack(h);
+    }
+    TreeNode n;
+    n.id = nid;
+    n.name = name;
+    n.kind = kind;
+    n.parent = pid;
+    n.data = data;
+    n.createdAt = n.updatedAt = QDateTime::currentMSecsSinceEpoch();
+    nodes.insert(nid, n);
+    dirty = true;
+    return &nodes[nid];
+}
+
+bool TreeStore::rename(const QString &nodeId, const QString &name)
+{
+    TreeNode *n = get(nodeId);
+    if (!n || n->id == root)
+        return false;
+    n->name = name;
+    n->updatedAt = QDateTime::currentMSecsSinceEpoch();
+    dirty = true;
+    return true;
+}
+
+bool TreeStore::setData(const QString &nodeId, const QJsonObject &dataIn)
+{
+    TreeNode *n = get(nodeId);
+    if (!n)
+        return false;
+    QJsonObject data = dataIn;
+    if (data.contains("content_html") && data.value("content_html").isString()) {
+        QString h = data.value("content_html").toString();
+        if (!h.isEmpty())
+            data["content_html"] = HtmlStore::pack(h);
+    }
+    n->data = data;
+    n->updatedAt = QDateTime::currentMSecsSinceEpoch();
+    dirty = true;
+    return true;
+}
+
+QStringList TreeStore::remove(const QString &nodeId)
+{
+    TreeNode *n = get(nodeId);
+    if (!n || n->id == root)
+        return QStringList();
+    QStringList ids;
+    ids << nodeId;
+    for (TreeNode *d : allDescendants(nodeId))
+        ids << d->id;
+    for (const QString &i : ids)
+        nodes.remove(i);
+    dirty = true;
+    return ids;
+}
+
+bool TreeStore::move(const QString &nodeId, const QString &newParentId)
+{
+    TreeNode *n = get(nodeId);
+    if (!n || n->id == root)
+        return false;
+    QString np = newParentId.isEmpty() ? root : newParentId;
+    if (!nodes.contains(np))
+        return false;
+    TreeNode *p = get(np);
+    if (!p || p->kind != "folder")
+        return false;
+    if (np == nodeId || isDescendant(np, nodeId))
+        return false;
+    if (parentOf(n) == np)
+        return false;
+    n->parent = np;
+    n->updatedAt = QDateTime::currentMSecsSinceEpoch();
+    dirty = true;
+    return true;
+}
+
+QPair<bool, QString> TreeStore::merge(const QString &srcId, const QString &dstId, const QString &onConflict)
+{
+    TreeNode *src = get(srcId);
+    TreeNode *dst = get(dstId);
+    if (!src || !dst || srcId == dstId)
+        return qMakePair(false, QStringLiteral("节点不存在或相同"));
+    if (src->id == root)
+        return qMakePair(false, QStringLiteral("不能合并根目录"));
+
+    // 文件 -> 文件：合并业务数据（目标优先）
+    if (src->kind != "folder" && dst->kind != "folder") {
+        QJsonObject merged = src->data;
+        for (auto it = dst->data.begin(); it != dst->data.end(); ++it)
+            merged.insert(it.key(), it.value());
+        dst->data = merged;
+        dst->updatedAt = QDateTime::currentMSecsSinceEpoch();
+        nodes.remove(srcId);
+        dirty = true;
+        return qMakePair(true, QStringLiteral("已合并到「%1」").arg(dst->name));
+    }
+
+    // 目标不是目录：以其父目录为目标
+    if (dst->kind != "folder") {
+        TreeNode *p = get(dst->parent);
+        dst = p ? p : get(root);
+        if (!dst)
+            return qMakePair(false, QStringLiteral("目标目录不存在"));
+    }
+
+    // 源不是目录：直接移动
+    if (src->kind != "folder") {
+        QString srcName = src->name;
+        QString dstName = dst->name;
+        bool ok = move(srcId, dst->id);
+        return qMakePair(ok, ok ? QStringLiteral("已移动到「%1」").arg(dstName)
+                                : QStringLiteral("移动失败"));
+    }
+
+    // 目录 -> 目录：逐个移动子节点并去重
+    int moved = 0;
+    QStringList skipped;
+    const QString dstIdNow = dst->id;
+    const QVector<TreeNode *> kids = children(srcId);
+    for (TreeNode *child : kids) {
+        TreeNode *exist = findByParentName(child->name, child->kind, dstIdNow);
+        if (exist && onConflict == QLatin1String("rename")) {
+            QString base = stemOf(child->name);
+            QString ext = suffixOf(child->name);
+            int i = 2;
+            while (findByParentName(QString("%1(%2)%3").arg(base).arg(i).arg(ext), child->kind, dstIdNow))
+                ++i;
+            child->name = QString("%1(%2)%3").arg(base).arg(i).arg(ext);
+        } else if (exist && onConflict == QLatin1String("skip")) {
+            skipped.append(child->name);
+            continue;
+        }
+        child->parent = dstIdNow;
+        child->updatedAt = QDateTime::currentMSecsSinceEpoch();
+        ++moved;
+    }
+    QString srcName = src->name;
+    QString dstName = get(dstIdNow) ? get(dstIdNow)->name : dst->name;
+    nodes.remove(srcId);
+    dirty = true;
+    QString msg = QStringLiteral("已合并「%1」→「%2」，%3 项").arg(srcName, dstName).arg(moved);
+    if (!skipped.isEmpty())
+        msg += QStringLiteral("，跳过 %1 项同名").arg(skipped.size());
+    return qMakePair(true, msg);
+}
