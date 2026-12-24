@@ -28,6 +28,7 @@
 #include <QMouseEvent>
 #include <QTextDocument>
 #include <QTextCursor>
+#include <QTextFrameFormat>
 #include <cstdio>
 
 #define private public
@@ -202,8 +203,8 @@ int main(int argc, char **argv)
         shot(&ad, shotDir + "/00c_login.png");
         CHECK(ad.height() <= 540, "登录/注册窗口高度紧凑（<=540px）");
         CHECK(ad.findChild<QWidget *>("authBar") != nullptr, "登录窗口使用紧凑自定义标题栏");
-        CHECK(ad.windowTitle().contains(QStringLiteral("v2.5")) && ad.windowTitle().contains(QStringLiteral("记事本")),
-              "登录窗口标题显示版本号 v2.5");
+        CHECK(ad.windowTitle().contains(QStringLiteral("v2.6")) && ad.windowTitle().contains(QStringLiteral("记事本")),
+              "登录窗口标题显示版本号 v2.6");
         ad.close();
     }
 
@@ -222,12 +223,12 @@ int main(int argc, char **argv)
     win->resize(1320, 840);
     win->show();
     pump(300);
-    CHECK(win->windowTitle().contains(QStringLiteral("v2.5")),
-          "登录后主窗口标题显示版本号 v2.5");
+    CHECK(win->windowTitle().contains(QStringLiteral("v2.6")),
+          "登录后主窗口标题显示版本号 v2.6");
     {
         bool homeHasVersion = false;
         for (QLabel *l : win->findChildren<QLabel *>())
-            if (l->text().contains(QStringLiteral("v2.5")) && l->text().contains(QStringLiteral("更新日期")))
+            if (l->text().contains(QStringLiteral("v2.6")) && l->text().contains(QStringLiteral("更新日期")))
                 homeHasVersion = true;
         CHECK(homeHasVersion, "登录后首页显示版本号与更新日期");
     }
@@ -663,6 +664,67 @@ int main(int argc, char **argv)
                     win->m_editor->undo();
                 }
             }
+        }
+    }
+
+    // ---------- v2.6：表格自定义宽高/边框磅值 + 一键 MD 代码修饰
+    {
+        TreeNode *rich = nullptr;
+        TreeNode *md = nullptr;
+        for (auto &n : win->m_doc->nodes) {
+            if (n.name == QString::fromUtf8("会议纪要") && n.kind == "doc") rich = win->m_doc->get(n.id);
+            if (n.name == QString::fromUtf8("项目周报") && n.kind == "doc") md = win->m_doc->get(n.id);
+        }
+        if (rich) {
+            win->goModule("doc");
+            win->openNodeById(false, rich->id);
+            pump(60);
+            win->m_editor->setHtml(QStringLiteral(
+                "<table border=\"1\" cellpadding=\"4\" width=\"100%\"><tr><td><p>单元格</p></td></tr></table>"));
+            QTextCursor tc(win->m_editor->document());
+            tc.setPosition(2);
+            win->m_editor->setTextCursor(tc);
+            TableStyleProps p;
+            p.percentWidth = true;
+            p.widthValue = 70;
+            p.borderPt = 2.5;
+            p.borderColor = QStringLiteral("#336699");
+            p.borderStyle = QTextFrameFormat::BorderStyle_Solid;
+            p.cellPaddingPx = 8;
+            p.minRowHeightPx = 36;
+            p.fixedRowHeight = false;
+            CHECK(win->applyTableStyle(p), "表格属性可应用到光标所在表格");
+            const QString th = win->m_editor->toHtml();
+            CHECK(th.contains(QStringLiteral("width=\"70%\""))
+                  && th.contains(QStringLiteral("border=\"2.5\""))
+                  && th.contains(QStringLiteral("line-height:36")),
+                  "表格宽度、边框磅值与行高写入 HTML 并保留");
+            win->m_editor->undo();
+        }
+        if (md) {
+            win->goModule("doc");
+            win->openNodeById(false, md->id);
+            pump(60);
+            win->m_mdMode = true;
+            win->m_editor->setPlainText(QStringLiteral("{\n  \"name\": \"test\",\n  \"version\": 2\n}"));
+            QTextCursor c(win->m_editor->document());
+            c.select(QTextCursor::Document);
+            win->m_editor->setTextCursor(c);
+            win->decorateSelectionAsMarkdownCode();
+            const QString mdOut = win->m_editor->toPlainText();
+            CHECK(mdOut.contains(QStringLiteral("```json")) && mdOut.contains(QStringLiteral("```")),
+                  "一键 MD 修饰自动识别 JSON 并包裹围栏代码块");
+            win->m_editor->undo();
+            win->m_mdMode = false;
+            win->m_editor->setHtml(QStringLiteral("<p>{\"a\": 1, \"b\": 2}</p>"));
+            QTextCursor c2(win->m_editor->document());
+            c2.select(QTextCursor::Document);
+            win->m_editor->setTextCursor(c2);
+            win->decorateSelectionAsMarkdownCode();
+            CHECK(win->m_editor->toHtml().contains(QStringLiteral("<table"))
+                  && win->m_editor->toHtml().contains(QStringLiteral("JSON")),
+                  "富文本模式一键 MD 修饰生成带语言标签的代码块表格");
+            win->m_editor->undo();
         }
     }
 

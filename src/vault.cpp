@@ -11,9 +11,44 @@
 #include <QJsonValue>
 #include <QSaveFile>
 #include <QTextStream>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QHash>
+#include <QCryptographicHash>
 #include <cmath>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 
 namespace Vault {
+
+namespace {
+// 会话内派生密钥与文件 Base64 收集缓存：避免每次保存都重复 20 万次 PBKDF2
+// 以及反复读取/编码大体积原文件与图片，同时保持 DEDV1 文件格式完全兼容。
+struct KeyCache {
+    QString path;
+    QByteArray passwordHash;
+    QByteArray salt;
+    QByteArray key;
+};
+struct B64Entry {
+    qint64 size = -1;
+    qint64 mtime = -1;
+    QString b64;
+};
+QMutex g_cacheMutex;
+KeyCache g_keyCache;
+QHash<QString, B64Entry> g_b64Cache;
+const qint64 kMaxB64CacheBytes = 256LL * 1024 * 1024;
+qint64 g_b64CacheBytes = 0;
+} // namespace
+
+void clearCollectCache()
+{
+    QMutexLocker lk(&g_cacheMutex);
+    g_b64Cache.clear();
+    g_b64CacheBytes = 0;
+}
 
 QString humanSize(qint64 n)
 {
@@ -86,24 +121,37 @@ void autoBackup(const QString &vaultPath, int keep)
     while (QFileInfo::exists(dst)) {
         dst = bd.filePath(QString("%1_%2_%3.data").arg(base, stamp).arg(i++));
     }
-    QString tmp = dst + ".tmp";
+    // 大仓库（含图片/原文件的 Base64）整份复制会显著拖慢每次保存与退出；
+    // NTFS 同卷优先使用硬链接做 O(1) 快照，QSaveFile 以新文件原子替换仓库，
+    // 旧 inode 由备份独立持有，既保留完整备份又几乎零成本。
+    bool linked = false;
+#ifdef Q_OS_WIN
     {
-        QFile src(vaultPath);
-        QSaveFile out(tmp);
-        if (!src.open(QIODevice::ReadOnly) || !out.open(QIODevice::WriteOnly))
-            return;
-        char buf[1 << 20];
-        while (!src.atEnd()) {
-            qint64 n = src.read(buf, sizeof(buf));
-            if (n <= 0) break;
-            if (out.write(buf, n) != n) { out.cancelWriting(); return; }
-        }
-        out.commit();
+        QString srcW = QDir::toNativeSeparators(QFileInfo(vaultPath).absoluteFilePath());
+        QString dstW = QDir::toNativeSeparators(QFileInfo(dst).absoluteFilePath());
+        linked = CreateHardLinkW((LPCWSTR)dstW.utf16(), (LPCWSTR)srcW.utf16(), nullptr) != 0;
     }
-    QFile::remove(dst);
-    if (!QFile::rename(tmp, dst)) {
-        QFile::remove(tmp);
-        return;
+#endif
+    if (!linked) {
+        QString tmp = dst + ".tmp";
+        {
+            QFile src(vaultPath);
+            QSaveFile out(tmp);
+            if (!src.open(QIODevice::ReadOnly) || !out.open(QIODevice::WriteOnly))
+                return;
+            char buf[1 << 20];
+            while (!src.atEnd()) {
+                qint64 n = src.read(buf, sizeof(buf));
+                if (n <= 0) break;
+                if (out.write(buf, n) != n) { out.cancelWriting(); return; }
+            }
+            out.commit();
+        }
+        QFile::remove(dst);
+        if (!QFile::rename(tmp, dst)) {
+            QFile::remove(tmp);
+            return;
+        }
     }
     // 只保留最近 keep 份
     QFileInfoList entries = QDir(bd.absolutePath()).entryInfoList(
@@ -124,12 +172,29 @@ bool save(const QJsonObject &payload, const QString &password, const QString &pa
         if (err) *err = msg;
         return false;
     };
-    QByteArray salt = Crypto::randomBytes(16);
-    if (salt.size() != 16)
-        return fail(QStringLiteral("随机数生成失败"));
-    QByteArray key = Crypto::deriveFernetKey(password, salt, kIterations);
-    if (key.size() != 32)
-        return fail(QStringLiteral("密钥派生失败"));
+    const QByteArray pwdHash = QCryptographicHash::hash(password.toUtf8(), QCryptographicHash::Sha256);
+    QByteArray salt, key;
+    {
+        QMutexLocker lk(&g_cacheMutex);
+        if (g_keyCache.path == path && g_keyCache.passwordHash == pwdHash
+            && g_keyCache.salt.size() == 16 && g_keyCache.key.size() == 32) {
+            salt = g_keyCache.salt;
+            key = g_keyCache.key;
+        }
+    }
+    if (salt.size() != 16) {
+        salt = Crypto::randomBytes(16);
+        if (salt.size() != 16)
+            return fail(QStringLiteral("随机数生成失败"));
+        key = Crypto::deriveFernetKey(password, salt, kIterations);
+        if (key.size() != 32)
+            return fail(QStringLiteral("密钥派生失败"));
+        QMutexLocker lk(&g_cacheMutex);
+        g_keyCache.path = path;
+        g_keyCache.passwordHash = pwdHash;
+        g_keyCache.salt = salt;
+        g_keyCache.key = key;
+    }
 
     QByteArray raw = QJsonDocument(payload).toJson(QJsonDocument::Compact);
 
@@ -268,11 +333,37 @@ QJsonObject collect(const QString &workdir)
         if (dp.exists()) {
             const QFileInfoList list = dp.entryInfoList(QDir::Files, QDir::Name);
             for (const QFileInfo &fi : list) {
-                QFile f(fi.absoluteFilePath());
-                if (f.open(QIODevice::ReadOnly)) {
-                    QByteArray raw = f.readAll();
-                    entry.insert(fi.fileName(), QString::fromLatin1(raw.toBase64()));
+                const QString abs = fi.absoluteFilePath();
+                const qint64 sz = fi.size();
+                const qint64 mt = fi.lastModified().toMSecsSinceEpoch();
+                QString b64;
+                {
+                    QMutexLocker lk(&g_cacheMutex);
+                    auto it = g_b64Cache.find(abs);
+                    if (it != g_b64Cache.end() && it->size == sz && it->mtime == mt)
+                        b64 = it->b64;
                 }
+                if (b64.isEmpty()) {
+                    QFile f(abs);
+                    if (f.open(QIODevice::ReadOnly)) {
+                        b64 = QString::fromLatin1(f.readAll().toBase64());
+                        QMutexLocker lk(&g_cacheMutex);
+                        if (g_b64CacheBytes > kMaxB64CacheBytes) {
+                            g_b64Cache.clear();
+                            g_b64CacheBytes = 0;
+                        }
+                        if (sz >= 4096) {
+                            B64Entry e;
+                            e.size = sz;
+                            e.mtime = mt;
+                            e.b64 = b64;
+                            g_b64Cache.insert(abs, e);
+                            g_b64CacheBytes += sz;
+                        }
+                    }
+                }
+                if (!b64.isEmpty())
+                    entry.insert(fi.fileName(), b64);
             }
         }
         dirs.insert(d, entry);
@@ -288,6 +379,7 @@ static bool safeName(const QString &n)
 
 int restore(const QJsonObject &payload, const QString &workdir)
 {
+    clearCollectCache();
     QDir().mkpath(workdir);
     int n = 0;
     QJsonObject files = payload.value("files").toObject();
@@ -326,6 +418,7 @@ int restore(const QJsonObject &payload, const QString &workdir)
 
 int purgePlaintext(const QString &workdir)
 {
+    clearCollectCache();
     int removed = 0;
     for (const QString &name : dataFiles()) {
         if (name == QStringLiteral("account.json"))

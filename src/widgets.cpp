@@ -15,6 +15,7 @@
 #include <QHBoxLayout>
 #include <QInputMethodEvent>
 #include <QKeyEvent>
+#include <QImageReader>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
@@ -218,10 +219,11 @@ void RichTextEdit::insertImageFile(const QString &path, bool newParagraph)
 
 void RichTextEdit::insertImageSaved(const QString &absPath, bool newParagraph)
 {
-    QImage im(absPath);
-    if (im.isNull())
+    QImageReader rd(absPath);
+    const QSize sz = rd.size();
+    if (!sz.isValid() || sz.isEmpty())
         return;
-    int w = im.width(), h = im.height();
+    int w = sz.width(), h = sz.height();
     if (w > Images::kMaxInsertWidth) {
         h = h * Images::kMaxInsertWidth / w;
         w = Images::kMaxInsertWidth;
@@ -265,6 +267,8 @@ void RichTextEdit::contextMenuEvent(QContextMenuEvent *e)
     QTextImageFormat imgFmt;
     int imgPos = -1;
     QTextCursor tc = cursorForPosition(e->pos());
+    if (!isReadOnly())
+        setTextCursor(tc);
     if (!isReadOnly() && findImageAt(document(), tc.position(), &imgFmt, &imgPos)) {
         const QString src = imgFmt.name();
         QMenu menu(this);
@@ -335,7 +339,21 @@ void RichTextEdit::contextMenuEvent(QContextMenuEvent *e)
         }
         return;
     }
-    QTextEdit::contextMenuEvent(e);
+    QMenu *menu = createStandardContextMenu();
+    if (!isReadOnly()) {
+        menu->addSeparator();
+        QAction *aTbl = menu->addAction(QStringLiteral("表格属性（宽高 / 边框磅值）…"));
+        QAction *aMd = menu->addAction(QStringLiteral("一键 MD 代码修饰"));
+        QAction *chosen = menu->exec(e->globalPos());
+        delete menu;
+        if (chosen == aTbl)
+            emit tablePropertiesRequested();
+        else if (chosen == aMd)
+            emit mdCodeDecorationRequested();
+    } else {
+        menu->exec(e->globalPos());
+        delete menu;
+    }
 }
 
 // ---------------------------------------------------------------- CalendarPanel

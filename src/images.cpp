@@ -83,7 +83,7 @@ QString saveBytes(const QByteArray &raw, const QString &ext)
     QDir dir(d);
     const QFileInfoList list = dir.entryInfoList(QDir::Files);
     for (const QFileInfo &fi : list) {
-        if (!fi.fileName().contains(digest.left(10)))
+        if (!fi.fileName().contains(digest.left(10)) || fi.size() != raw.size())
             continue;
         QFile f(fi.absoluteFilePath());
         if (f.open(QIODevice::ReadOnly) && md5Hex(f.readAll()) == digest)
@@ -136,18 +136,41 @@ QString saveImageBytes(const QByteArray &raw, const QString &ext, const QString 
         else if (mime.contains("svg")) e = ".svg";
     }
     if (e == ".jpe" || e == ".jpeg") e = ".jpg";
+    // 仅读图片头获取尺寸：Word/PDF 中常含 4000px 以上大图，原样落盘会让
+    // 图片体积、加密仓库体积以及后续加载/搜索/退出全线变慢
+    QBuffer headBuf(const_cast<QByteArray *>(&raw));
+    headBuf.open(QIODevice::ReadOnly);
+    QImageReader head(&headBuf);
+    head.setDecideFormatFromContent(true);
+    const QSize dim = head.size();
+    const bool tooLarge = dim.isValid() && qMax(dim.width(), dim.height()) > kMaxKeepEdge;
     QImage img;
     bool qtOk = img.loadFromData(raw) && !img.isNull();
     if (qtOk) {
         static const QStringList okExts = QStringList()
             << ".png" << ".jpg" << ".jpeg" << ".gif" << ".bmp" << ".webp"
             << ".tif" << ".tiff" << ".ico" << ".ppm" << ".pgm" << ".pbm" << ".xbm" << ".xpm";
-        if (!e.isEmpty() && okExts.contains(e)) {
+        if (!tooLarge && !e.isEmpty() && okExts.contains(e)) {
             QString p = saveBytes(raw, e);
             if (!p.isEmpty())
                 return p;
         }
-        return saveQImage(img);
+        // 超限大图等比缩放；JPEG 按 JPEG 质量 88 重编码以控制体积，其余统一 PNG
+        QImage scaled = img;
+        if (qMax(scaled.width(), scaled.height()) > kMaxKeepEdge)
+            scaled = scaled.scaled(kMaxKeepEdge, kMaxKeepEdge, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        QByteArray buf;
+        if ((e == ".jpg" || e == ".jpeg") && scaled.hasAlphaChannel() == false) {
+            QBuffer qb(&buf);
+            qb.open(QIODevice::WriteOnly);
+            if (scaled.save(&qb, "JPG", 88))
+                return saveBytes(buf, ".jpg");
+        }
+        QBuffer qb(&buf);
+        qb.open(QIODevice::WriteOnly);
+        if (scaled.save(&qb, "PNG"))
+            return saveBytes(buf, ".png");
+        return saveQImage(scaled);
     }
     return QString();
 }
@@ -273,8 +296,20 @@ QImage loadImage(const QString &src)
         if (QImage *hit = cache.object(key))
             return *hit;
     }
+    // 大图按显示需求缩放解码：编辑器中图片最大插入宽度 640px，PDF/DOCX 导出
+    // 亦会限幅，避免为 2000px 图片分配数十 MB 内存并长时间阻塞 UI 重绘
     QImage img;
-    img.load(path);
+    const int kMaxDecodeEdge = 1600;
+    QImageReader reader(path);
+    reader.setAutoTransform(true);
+    const QSize full = reader.size();
+    if (full.isValid() && qMax(full.width(), full.height()) > kMaxDecodeEdge) {
+        QSize scaled = full.scaled(kMaxDecodeEdge, kMaxDecodeEdge, Qt::KeepAspectRatio);
+        reader.setScaledSize(scaled);
+    }
+    img = reader.read();
+    if (img.isNull())
+        img.load(path);
     if (!img.isNull()) {
         const int cost = qMax(1, int((qint64)img.width() * img.height() * qMax(1, img.depth() / 8) / 1024));
         QMutexLocker locker(&cacheMutex);

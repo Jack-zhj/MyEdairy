@@ -53,6 +53,8 @@ public:
     void insertImageSaved(const QString &absPath, bool newParagraph = false);
 signals:
     void saveRequested();
+    void tablePropertiesRequested();
+    void mdCodeDecorationRequested();
 protected:
     void insertFromMimeData(const QMimeData *source) override;
     bool canInsertFromMimeData(const QMimeData *source) const override;

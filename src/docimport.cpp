@@ -9,6 +9,7 @@
 #include <QFileInfo>
 #include <QBuffer>
 #include <QImage>
+#include <QImageReader>
 #include <QMap>
 #include <QRegularExpression>
 #include <QSet>
@@ -201,10 +202,12 @@ QString textToHtml(const QString &text)
 
 QString fitImgAttrs(const QString &savedAbs)
 {
-    QImage img(savedAbs);
-    if (img.isNull())
+    // 仅读取图片头尺寸，避免导入带大量高清图的 Word 时逐张全量解码
+    QImageReader rd(savedAbs);
+    const QSize sz = rd.size();
+    if (!sz.isValid() || sz.isEmpty())
         return QString();
-    int w = img.width(), h = img.height();
+    int w = sz.width(), h = sz.height();
     int maxW = Images::kMaxInsertWidth;
     if (w > maxW) {
         h = h * maxW / w;
@@ -267,6 +270,34 @@ QString docxImage(const QString &rid, const QMap<QString, QString> &rels,
     QString html = imageHtml(saved);
     cache.insert(rid, html);
     return html;
+}
+
+// 读取 OOXML 属性（兼容带 w: 前缀与无前缀两种写法）
+static QString wAttr(const QXmlStreamReader &r, const char *local)
+{
+    QString v = r.attributes().value(QStringLiteral("w:") + QLatin1String(local)).toString();
+    if (v.isEmpty())
+        v = r.attributes().value(QLatin1String(local)).toString();
+    return v;
+}
+
+// DOCX 表格属性：宽度 / 行高 / 边框磅值与颜色 / 内边距
+struct DocxTableProps {
+    QString widthAttr = QStringLiteral("100%");
+    double borderPt = 1.0;
+    QString borderColor = QStringLiteral("#b8b8b8");
+    QString borderStyle = QStringLiteral("solid");
+    double cellPadPx = 4.0;
+    double rowHeightPx = 0.0;
+    bool fixedRowHeight = false;
+};
+
+static QString cssBorderStyleName(const QString &wVal)
+{
+    if (wVal == QLatin1String("dashed")) return QStringLiteral("dashed");
+    if (wVal == QLatin1String("dotted")) return QStringLiteral("dotted");
+    if (wVal == QLatin1String("double")) return QStringLiteral("double");
+    return QStringLiteral("solid");
 }
 
 // 将 document.xml 的节点流转换为 HTML（按 w:p / w:tbl 结构递归）
@@ -488,43 +519,207 @@ struct DocxParser {
         return out + imgHtml;
     }
 
-    QString parseTable()
+    void readTblPr(DocxTableProps &p)
     {
-        QString rows;
-        while (!r.atEnd()) {
-            r.readNext();
-            if (r.isEndElement() && r.name() == "tbl")
-                break;
-            if (r.isStartElement() && r.name() == "tr") {
-                QString cells;
-                bool first = rows.isEmpty();
-                while (!r.atEnd()) {
-                    r.readNext();
-                    if (r.isEndElement() && r.name() == "tr")
-                        break;
-                    if (r.isStartElement() && r.name() == "tc") {
-                        QString cellInner;
-                        while (!r.atEnd()) {
-                            r.readNext();
-                            if (r.isEndElement() && r.name() == "tc")
-                                break;
-                            if (r.isStartElement() && r.name() == "p")
-                                cellInner += parseParagraph();
-                            else if (r.isStartElement() && r.name() == "tbl")
-                                cellInner += parseTable();
-                        }
-                        cells += QString("<td style=\"padding:4px 6px;border:1px solid #b8b8b8;%1\">%2</td>")
-                                     .arg(first ? QStringLiteral("background-color:#eef2f8;font-weight:600;")
-                                                : QString(),
-                                          cellInner);
+        while (r.readNextStartElement()) {
+            const QString n = r.name().toString();
+            if (n == QLatin1String("tblW")) {
+                const QString type = wAttr(r, "type");
+                const int w = wAttr(r, "w").toInt();
+                if (type == QLatin1String("pct") && w > 0)
+                    p.widthAttr = QStringLiteral("%1%").arg(w / 50.0, 0, 'f', 1);
+                else if (type == QLatin1String("dxa") && w > 0)
+                    p.widthAttr = QString::number(qBound(80, w / 15, 4000));
+                r.skipCurrentElement();
+            } else if (n == QLatin1String("tblBorders")) {
+                while (r.readNextStartElement()) {
+                    const QString val = wAttr(r, "val");
+                    const int sz = wAttr(r, "sz").toInt();
+                    const QString color = docxHexColor(wAttr(r, "color"));
+                    if (val != QLatin1String("none") && val != QLatin1String("nil") && sz > 0) {
+                        p.borderPt = sz / 8.0;
+                        p.borderStyle = cssBorderStyleName(val);
+                        if (!color.isEmpty())
+                            p.borderColor = color;
                     }
+                    r.skipCurrentElement();
                 }
-                rows += "<tr>" + cells + "</tr>";
+            } else if (n == QLatin1String("tblCellMar")) {
+                double left = 0, right = 0, top = 0, bottom = 0;
+                while (r.readNextStartElement()) {
+                    const int w = wAttr(r, "w").toInt();
+                    const QString side = r.name().toString();
+                    if (side == QLatin1String("left")) left = w / 15.0;
+                    else if (side == QLatin1String("right")) right = w / 15.0;
+                    else if (side == QLatin1String("top")) top = w / 15.0;
+                    else if (side == QLatin1String("bottom")) bottom = w / 15.0;
+                    r.skipCurrentElement();
+                }
+                const double avg = (left + right + top + bottom) / 4.0;
+                if (avg > 0)
+                    p.cellPadPx = qBound(0.0, avg, 40.0);
+            } else {
+                r.skipCurrentElement();
             }
         }
-        return QString("<table border=\"1\" cellspacing=\"0\" cellpadding=\"4\" "
-                       "style=\"border-collapse:collapse;margin:0 0 10px 0;\">%1</table>")
-            .arg(rows);
+    }
+
+    void readTrPr(DocxTableProps &p, double &rowH, bool &fixedH)
+    {
+        rowH = 0;
+        fixedH = false;
+        while (r.readNextStartElement()) {
+            if (r.name() == QLatin1String("trHeight")) {
+                const int tw = wAttr(r, "val").toInt();
+                if (tw > 0)
+                    rowH = qBound(0.0, tw / 15.0, 600.0);
+                fixedH = wAttr(r, "hRule") == QLatin1String("exact");
+                r.skipCurrentElement();
+            } else {
+                r.skipCurrentElement();
+            }
+        }
+        Q_UNUSED(p);
+    }
+
+    struct CellPr {
+        QString widthAttr;
+        QString bg;
+        QString borderCss;
+    };
+    CellPr readTcPr()
+    {
+        CellPr cp;
+        while (r.readNextStartElement()) {
+            const QString n = r.name().toString();
+            if (n == QLatin1String("tcW")) {
+                const QString type = wAttr(r, "type");
+                const int w = wAttr(r, "w").toInt();
+                if (type == QLatin1String("pct") && w > 0)
+                    cp.widthAttr = QStringLiteral("%1%").arg(w / 50.0, 0, 'f', 1);
+                else if (w > 0)
+                    cp.widthAttr = QString::number(qBound(10, w / 15, 4000));
+                r.skipCurrentElement();
+            } else if (n == QLatin1String("shd")) {
+                const QString fill = docxHexColor(wAttr(r, "fill"));
+                if (!fill.isEmpty())
+                    cp.bg = fill;
+                r.skipCurrentElement();
+            } else if (n == QLatin1String("tcBorders")) {
+                static const char *const sides[] = {"top", "left", "bottom", "right"};
+                while (r.readNextStartElement()) {
+                    const QString side = r.name().toString();
+                    const QString val = wAttr(r, "val");
+                    const int sz = wAttr(r, "sz").toInt();
+                    const QString col = docxHexColor(wAttr(r, "color"));
+                    if (val != QLatin1String("none") && val != QLatin1String("nil") && sz > 0 && !col.isEmpty()) {
+                        for (const char *s : sides) {
+                            if (side == QLatin1String(s)) {
+                                cp.borderCss += QStringLiteral("border-%1:%2pt %3 %4;")
+                                                    .arg(QLatin1String(s), QString::number(sz / 8.0, 'f', 2),
+                                                         cssBorderStyleName(val), col);
+                                break;
+                            }
+                        }
+                    }
+                    r.skipCurrentElement();
+                }
+            } else if (n == QLatin1String("tcMar")) {
+                while (r.readNextStartElement()) {
+                    const int w = wAttr(r, "w").toInt();
+                    if (w > 0)
+                        cp.borderCss += QStringLiteral("padding-%1:%2px;")
+                                            .arg(r.name().toString(), QString::number(w / 15.0, 'f', 0));
+                    r.skipCurrentElement();
+                }
+            } else {
+                r.skipCurrentElement();
+            }
+        }
+        return cp;
+    }
+
+    static void applyRowHeight(QString *cellInner, double rowH, bool fixedH)
+    {
+        if (!cellInner || rowH <= 0)
+            return;
+        const QString lh = QStringLiteral("line-height:%1; -qt-line-height-type:%2;")
+                               .arg(rowH, 0, 'f', 0)
+                               .arg(fixedH ? QStringLiteral("fixed") : QStringLiteral("minimum"));
+        const int pIdx = cellInner->indexOf(QStringLiteral("<p"));
+        if (pIdx >= 0) {
+            const int gt = cellInner->indexOf(QLatin1Char('>'), pIdx);
+            if (gt > pIdx) {
+                const int st = cellInner->indexOf(QStringLiteral("style=\""), pIdx);
+                if (st > pIdx && st < gt)
+                    cellInner->insert(st + 7, lh);
+                else
+                    cellInner->insert(gt, QStringLiteral(" style=\"%1\"").arg(lh));
+            }
+        } else {
+            *cellInner = QStringLiteral("<p style=\"%1\">%2</p>").arg(lh, *cellInner);
+        }
+    }
+
+    QString parseTable()
+    {
+        DocxTableProps tp;
+        QString rows;
+        while (r.readNextStartElement()) {
+            const QString n = r.name().toString();
+            if (n == QLatin1String("tblPr")) {
+                readTblPr(tp);
+            } else if (n == QLatin1String("tr")) {
+                QString cells;
+                bool first = rows.isEmpty();
+                double rowH = 0;
+                bool fixedH = false;
+                while (r.readNextStartElement()) {
+                    const QString tn = r.name().toString();
+                    if (tn == QLatin1String("trPr")) {
+                        readTrPr(tp, rowH, fixedH);
+                    } else if (tn == QLatin1String("tc")) {
+                        QString cellInner;
+                        CellPr cp;
+                        while (r.readNextStartElement()) {
+                            const QString cn = r.name().toString();
+                            if (cn == QLatin1String("tcPr"))
+                                cp = readTcPr();
+                            else if (cn == QLatin1String("p"))
+                                cellInner += parseParagraph();
+                            else if (cn == QLatin1String("tbl"))
+                                cellInner += parseTable();
+                            else
+                                r.skipCurrentElement();
+                        }
+                        applyRowHeight(&cellInner, rowH, fixedH);
+                        QString css = QStringLiteral("padding:%1px;border:%2pt %3 %4;")
+                                          .arg(tp.cellPadPx, 0, 'f', 0)
+                                          .arg(tp.borderPt, 0, 'f', 2)
+                                          .arg(tp.borderPt > 0 ? tp.borderStyle : QStringLiteral("none"),
+                                               tp.borderColor);
+                        if (first)
+                            css += QStringLiteral("background-color:#eef2f8;font-weight:600;");
+                        if (!cp.bg.isEmpty())
+                            css += QStringLiteral("background-color:%1;").arg(cp.bg);
+                        css += cp.borderCss;
+                        const QString wAttrStr = cp.widthAttr.isEmpty() ? QString() : QStringLiteral(" width=\"%1\"").arg(cp.widthAttr);
+                        cells += QStringLiteral("<td%1 style=\"%2\">%3</td>").arg(wAttrStr, css, cellInner);
+                    } else {
+                        r.skipCurrentElement();
+                    }
+                }
+                rows += QStringLiteral("<tr>") + cells + QStringLiteral("</tr>");
+            } else {
+                r.skipCurrentElement();
+            }
+        }
+        const QString style = QStringLiteral("border-collapse:collapse;margin:0 0 10px 0;border-style:%1;border-color:%2;")
+                                  .arg(tp.borderPt > 0 ? tp.borderStyle : QStringLiteral("none"), tp.borderColor);
+        return QStringLiteral("<table border=\"%1\" cellspacing=\"0\" cellpadding=\"%2\" width=\"%3\" style=\"%4\">%5</table>")
+            .arg(tp.borderPt, 0, 'f', 2)
+            .arg(tp.cellPadPx, 0, 'f', 0)
+            .arg(tp.widthAttr, style, rows);
     }
 };
 

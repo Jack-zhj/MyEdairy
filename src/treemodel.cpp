@@ -66,6 +66,7 @@ TreeNode TreeNode::fromDict(const QJsonObject &d)
     if (d.value("parent").isString())
         n.parent = d.value("parent").toString();
     n.data = d.value("data").toObject();
+    n.contentLen = n.data.value("content").toString().size();
     n.createdAt = (qint64)d.value("createdAt").toDouble();
     n.updatedAt = (qint64)d.value("updatedAt").toDouble();
     return n;
@@ -98,6 +99,8 @@ void TreeStore::load(const QString &rootName)
             nodes.clear();
         }
     }
+    m_nodeJsonCache.clear();
+    m_dirtyNodes.clear();
     root = newId("root");
     TreeNode r;
     r.id = root;
@@ -108,18 +111,51 @@ void TreeStore::load(const QString &rootName)
     dirty = true;
 }
 
+static QByteArray jsonQuoted(const QString &s)
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("k"), s);
+    const QByteArray b = QJsonDocument(o).toJson(QJsonDocument::Compact);
+    return b.mid(5, b.size() - 6);   // {"k":"..."} -> "..."
+}
+
+void TreeStore::invalidateNodeCache(const QString &id)
+{
+    if (id.isEmpty()) {
+        m_nodeJsonCache.clear();
+        m_dirtyNodes.clear();
+        return;
+    }
+    m_nodeJsonCache.remove(id);
+    m_dirtyNodes.insert(id);
+}
+
 bool TreeStore::save(bool force, bool fsync)
 {
     Q_UNUSED(fsync);
     if (!force && !dirty)
         return false;
-    QJsonObject ns;
-    for (auto it = nodes.constBegin(); it != nodes.constEnd(); ++it)
-        ns.insert(it.key(), it.value().toDict());
-    QJsonObject obj;
-    obj.insert("root", root);
-    obj.insert("nodes", ns);
-    QByteArray raw = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+    // 增量序列化：只有改动过的节点重新生成 JSON，大文档/带图 DOCX 编辑时不再全库重建
+    QByteArray raw;
+    raw.reserve(qMax<qint64>(256, m_nodeJsonCache.size() * 160));
+    raw.append("{\"root\":");
+    raw.append(jsonQuoted(root));
+    raw.append(",\"nodes\":{");
+    bool first = true;
+    for (auto it = nodes.constBegin(); it != nodes.constEnd(); ++it) {
+        QByteArray val = m_nodeJsonCache.value(it.key());
+        if (val.isEmpty() || m_dirtyNodes.contains(it.key())) {
+            val = QJsonDocument(it.value().toDict()).toJson(QJsonDocument::Compact);
+            m_nodeJsonCache.insert(it.key(), val);
+        }
+        if (!first) raw.append(',');
+        first = false;
+        raw.append(jsonQuoted(it.key()));
+        raw.append(':');
+        raw.append(val);
+    }
+    raw.append("}}");
+    m_dirtyNodes.clear();
 
     QSaveFile out(path);
     out.setDirectWriteFallback(true);
@@ -256,8 +292,10 @@ TreeNode *TreeStore::add(const QString &name, const QString &kind, const QString
     n.kind = kind;
     n.parent = pid;
     n.data = data;
+    n.contentLen = data.value("content").toString().size();
     n.createdAt = n.updatedAt = QDateTime::currentMSecsSinceEpoch();
     nodes.insert(nid, n);
+    invalidateNodeCache(nid);
     dirty = true;
     return &nodes[nid];
 }
@@ -269,6 +307,7 @@ bool TreeStore::rename(const QString &nodeId, const QString &name)
         return false;
     n->name = name;
     n->updatedAt = QDateTime::currentMSecsSinceEpoch();
+    invalidateNodeCache(nodeId);
     dirty = true;
     return true;
 }
@@ -285,7 +324,9 @@ bool TreeStore::setData(const QString &nodeId, const QJsonObject &dataIn)
             data["content_html"] = HtmlStore::pack(h);
     }
     n->data = data;
+    n->contentLen = data.value("content").toString().size();
     n->updatedAt = QDateTime::currentMSecsSinceEpoch();
+    invalidateNodeCache(nodeId);
     dirty = true;
     return true;
 }
@@ -299,8 +340,11 @@ QStringList TreeStore::remove(const QString &nodeId)
     ids << nodeId;
     for (TreeNode *d : allDescendants(nodeId))
         ids << d->id;
-    for (const QString &i : ids)
+    for (const QString &i : ids) {
         nodes.remove(i);
+        m_nodeJsonCache.remove(i);
+        m_dirtyNodes.remove(i);
+    }
     dirty = true;
     return ids;
 }
@@ -322,6 +366,7 @@ bool TreeStore::move(const QString &nodeId, const QString &newParentId)
         return false;
     n->parent = np;
     n->updatedAt = QDateTime::currentMSecsSinceEpoch();
+    invalidateNodeCache(nodeId);
     dirty = true;
     return true;
 }
@@ -334,6 +379,7 @@ QPair<bool, QString> TreeStore::merge(const QString &srcId, const QString &dstId
         return qMakePair(false, QStringLiteral("节点不存在或相同"));
     if (src->id == root)
         return qMakePair(false, QStringLiteral("不能合并根目录"));
+    invalidateNodeCache();
 
     // 文件 -> 文件：合并业务数据（目标优先）
     if (src->kind != "folder" && dst->kind != "folder") {

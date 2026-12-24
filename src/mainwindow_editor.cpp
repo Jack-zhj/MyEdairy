@@ -11,12 +11,19 @@
 #include <QBuffer>
 #include <QColorDialog>
 #include <QComboBox>
+#include <QBrush>
+#include <QCheckBox>
+#include <QColor>
 #include <QDateTime>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFont>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QJsonDocument>
@@ -28,15 +35,17 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QTextBlock>
+#include <QTextBlockFormat>
 #include <QTextCharFormat>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QTextLength>
+#include <QTextTable>
+#include <QTextTableFormat>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
 #include <QTextEdit>
-#include <QTextTable>
-#include <QTreeWidget>
 #include <QVBoxLayout>
 #include <functional>
 
@@ -121,10 +130,10 @@ void MainWindow::rebuildTree(bool diary)
 
             bool selfMatch = filter.isEmpty() || n->name.contains(filter, Qt::CaseInsensitive);
             if (!selfMatch) {
-                // 内容匹配（文档 / 日记正文）或子节点匹配时显示
-                if (n->data.value("content").toString().contains(filter, Qt::CaseInsensitive))
+                // 先判子节点匹配，避免对大文档正文做无谓的字符串拷贝
+                if (!kidsItems.isEmpty())
                     selfMatch = true;
-                else if (!kidsItems.isEmpty())
+                else if (n->data.value("content").toString().contains(filter, Qt::CaseInsensitive))
                     selfMatch = true;
             }
             if (!forceShow && filter.isEmpty())
@@ -606,7 +615,11 @@ QWidget *MainWindow::buildFormatBar(QWidget *parent)
     m_brushBtn->setCheckable(true);
     auto *imgBtn = makeButton(QStringLiteral("图片"), "fmtImg", QStringLiteral("插入图片"), bar);
     auto *tableBtn = makeButton(QStringLiteral("表格"), "fmtTable", QStringLiteral("插入表格"), bar);
+    auto *tblPropsBtn = makeButton(QStringLiteral("表格属性"), "fmtTableProps",
+                                   QStringLiteral("设置光标所在表格的宽度、行高、边框磅值与颜色（Ctrl+Shift+T 后可调整）"), bar);
     auto *codeBtn = makeButton(QStringLiteral("代码块"), "fmtCode", QStringLiteral("插入代码块"), bar);
+    auto *mdCodeBtn = makeButton(QStringLiteral("MD代码"), "fmtMdCode",
+                                 QStringLiteral("将选中的代码/配置一键修饰为 Markdown 代码块，自动识别语言（Ctrl+Shift+M）"), bar);
     m_mdBtn = makeButton(QStringLiteral("MD"), "fmtMd", QStringLiteral("插入 Markdown 模板"), bar);
 
     m_sizeCombo = new QComboBox(bar);
@@ -629,7 +642,9 @@ QWidget *MainWindow::buildFormatBar(QWidget *parent)
     l->addStretch(1);
     l->addWidget(imgBtn);
     l->addWidget(tableBtn);
+    l->addWidget(tblPropsBtn);
     l->addWidget(codeBtn);
+    l->addWidget(mdCodeBtn);
     l->addWidget(m_mdBtn);
 
     connect(m_boldBtn, &QPushButton::clicked, this, [this]() { formatBold(); });
@@ -647,7 +662,9 @@ QWidget *MainWindow::buildFormatBar(QWidget *parent)
     });
     connect(imgBtn, &QPushButton::clicked, this, [this]() { insertImageDialog(); });
     connect(tableBtn, &QPushButton::clicked, this, [this]() { insertTableDialog(); });
+    connect(tblPropsBtn, &QPushButton::clicked, this, [this]() { tablePropertiesDialog(); });
     connect(codeBtn, &QPushButton::clicked, this, [this]() { insertCodeBlockAction(); });
+    connect(mdCodeBtn, &QPushButton::clicked, this, [this]() { decorateSelectionAsMarkdownCode(); });
     connect(m_mdBtn, &QPushButton::clicked, this, [this]() { insertMarkdownTemplate(); });
     connect(m_sizeCombo, QOverload<int>::of(&QComboBox::activated), this, [this](int idx) {
         applyFontSizeToSelection(m_sizeCombo->itemData(idx).toInt());
@@ -1111,6 +1128,125 @@ void MainWindow::insertImageDialog()
     onEditorModified();
 }
 
+// 表格属性编辑对话框（插入表格 / 修改已有表格共用）
+static bool editTableStyleProps(QWidget *parent, TableStyleProps &p)
+{
+    QDialog dlg(parent);
+    dlg.setWindowTitle(QStringLiteral("表格属性"));
+    dlg.setMinimumWidth(340);
+    auto *form = new QFormLayout(&dlg);
+    form->setLabelAlignment(Qt::AlignRight);
+    form->setHorizontalSpacing(14);
+    form->setVerticalSpacing(9);
+    form->setContentsMargins(18, 16, 18, 16);
+
+    auto *widthType = new QComboBox(&dlg);
+    widthType->addItem(QStringLiteral("百分比 (%)"), 1);
+    widthType->addItem(QStringLiteral("固定宽度 (px)"), 0);
+    widthType->setCurrentIndex(p.percentWidth ? 0 : 1);
+
+    auto *widthSpin = new QDoubleSpinBox(&dlg);
+    widthSpin->setDecimals(1);
+    widthSpin->setSingleStep(5);
+    auto syncWidth = [&]() {
+        if (widthType->currentIndex() == 0) {
+            widthSpin->setRange(10, 100);
+            widthSpin->setSuffix(QStringLiteral(" %"));
+            widthSpin->setValue(qBound(10.0, p.widthValue, 100.0));
+        } else {
+            widthSpin->setRange(80, 4000);
+            widthSpin->setSuffix(QStringLiteral(" px"));
+            widthSpin->setValue(qBound(80.0, p.widthValue, 4000.0));
+        }
+    };
+    syncWidth();
+    QObject::connect(widthType, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [&](int) {
+        p.widthValue = widthSpin->value();
+        syncWidth();
+    });
+
+    auto *borderSpin = new QDoubleSpinBox(&dlg);
+    borderSpin->setRange(0, 24);
+    borderSpin->setDecimals(2);
+    borderSpin->setSingleStep(0.25);
+    borderSpin->setSuffix(QStringLiteral(" pt"));
+    borderSpin->setToolTip(QStringLiteral("0 表示无边框；支持 0.5、1.5 等小数磅值"));
+    borderSpin->setValue(p.borderPt);
+
+    auto *styleCombo = new QComboBox(&dlg);
+    static const char *const kBorderStyles[] = {
+        "无", "点线", "虚线", "实线", "双线", "点划线", "双点划线", "凹槽", "凸脊", "内嵌", "外凸"
+    };
+    for (int i = 0; i <= QTextFrameFormat::BorderStyle_Outset; ++i)
+        styleCombo->addItem(QString::fromUtf8(kBorderStyles[i]), i);
+    styleCombo->setCurrentIndex(qBound(0, p.borderStyle, int(QTextFrameFormat::BorderStyle_Outset)));
+
+    auto *colorBtn = new QPushButton(&dlg);
+    colorBtn->setObjectName("tool");
+    QColor borderColor(p.borderColor);
+    if (!borderColor.isValid())
+        borderColor = QColor(QStringLiteral("#808080"));
+    auto refreshColor = [&]() {
+        colorBtn->setText(borderColor.name(QColor::HexRgb).toUpper());
+        colorBtn->setStyleSheet(QStringLiteral("background:%1;color:%2;")
+                                    .arg(borderColor.name(QColor::HexRgb),
+                                         borderColor.lightness() < 128 ? QStringLiteral("#ffffff")
+                                                                       : QStringLiteral("#222222")));
+    };
+    refreshColor();
+    QObject::connect(colorBtn, &QPushButton::clicked, &dlg, [&]() {
+        QColor c = QColorDialog::getColor(borderColor, &dlg, QStringLiteral("选择边框颜色"));
+        if (c.isValid()) {
+            borderColor = c;
+            refreshColor();
+        }
+    });
+
+    auto *padSpin = new QDoubleSpinBox(&dlg);
+    padSpin->setRange(0, 40);
+    padSpin->setDecimals(1);
+    padSpin->setSingleStep(1);
+    padSpin->setSuffix(QStringLiteral(" px"));
+    padSpin->setValue(p.cellPaddingPx);
+
+    auto *rowSpin = new QDoubleSpinBox(&dlg);
+    rowSpin->setRange(0, 600);
+    rowSpin->setDecimals(1);
+    rowSpin->setSingleStep(4);
+    rowSpin->setSpecialValueText(QStringLiteral("自动"));
+    rowSpin->setSuffix(QStringLiteral(" px"));
+    rowSpin->setValue(p.minRowHeightPx);
+
+    auto *fixedChk = new QCheckBox(QStringLiteral("固定行高（超出内容裁剪，否则为最小行高）"), &dlg);
+    fixedChk->setChecked(p.fixedRowHeight);
+
+    form->addRow(QStringLiteral("表格宽度："), widthType);
+    form->addRow(QStringLiteral("宽度数值："), widthSpin);
+    form->addRow(QStringLiteral("边框磅值："), borderSpin);
+    form->addRow(QStringLiteral("边框样式："), styleCombo);
+    form->addRow(QStringLiteral("边框颜色："), colorBtn);
+    form->addRow(QStringLiteral("单元格内边距："), padSpin);
+    form->addRow(QStringLiteral("行高："), rowSpin);
+    form->addRow(QString(), fixedChk);
+
+    auto *btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, Qt::Horizontal, &dlg);
+    form->addRow(btns);
+    QObject::connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted)
+        return false;
+
+    p.percentWidth = widthType->currentIndex() == 0;
+    p.widthValue = widthSpin->value();
+    p.borderPt = borderSpin->value();
+    p.borderStyle = styleCombo->currentData().toInt();
+    p.borderColor = borderColor.name(QColor::HexRgb);
+    p.cellPaddingPx = padSpin->value();
+    p.minRowHeightPx = rowSpin->value();
+    p.fixedRowHeight = fixedChk->isChecked();
+    return true;
+}
+
 void MainWindow::insertTableDialog()
 {
     if (!m_editor || m_previewing)
@@ -1126,20 +1262,163 @@ void MainWindow::insertTableDialog()
     int cols = QInputDialog::getInt(this, QStringLiteral("插入表格"), QStringLiteral("列数："), 3, 1, 12, 1, &ok);
     if (!ok)
         return;
-    QString html = QStringLiteral("<table border=\"1\" cellspacing=\"0\" cellpadding=\"6\" width=\"100%\" "
-                                  "style=\"border-collapse:collapse;\">");
+
+    TableStyleProps props;
+    if (!editTableStyleProps(this, props))
+        return;
+
+    const QString widthAttr = props.percentWidth
+                                  ? QStringLiteral("%1%").arg(props.widthValue, 0, 'f', 1)
+                                  : QStringLiteral("%1").arg(props.widthValue, 0, 'f', 0);
+    static const char *const kCssBorder[] = {
+        "none", "dotted", "dashed", "solid", "double", "dashdot", "dotdash", "groove", "ridge", "inset", "outset"
+    };
+    const int bs = qBound(0, props.borderStyle, int(QTextFrameFormat::BorderStyle_Outset));
+    const QString cssBorder = (props.borderPt <= 0 || bs == QTextFrameFormat::BorderStyle_None)
+                                  ? QStringLiteral("none")
+                                  : QString::fromUtf8(kCssBorder[bs]);
+    const QString htmlStyle = QStringLiteral("border-collapse:collapse;border-style:%1;border-color:%2;")
+                                  .arg(cssBorder, props.borderColor);
+    QString html = QStringLiteral("<table border=\"%1\" cellspacing=\"0\" cellpadding=\"%2\" width=\"%3\" style=\"%4\">")
+                       .arg(props.borderPt, 0, 'f', 2)
+                       .arg(props.cellPaddingPx, 0, 'f', 0)
+                       .arg(widthAttr, htmlStyle);
+    const QString rowStyle = props.minRowHeightPx > 0
+                                 ? QStringLiteral("<p style=\"line-height:%1; -qt-line-height-type:%2;\"><br></p>")
+                                       .arg(props.minRowHeightPx, 0, 'f', 0)
+                                       .arg(props.fixedRowHeight ? QStringLiteral("fixed") : QStringLiteral("minimum"))
+                                 : QStringLiteral("<p><br></p>");
     for (int r = 0; r < rows; ++r) {
         html += QStringLiteral("<tr>");
         for (int c = 0; c < cols; ++c) {
             if (r == 0)
-                html += QStringLiteral("<td style=\"background-color:#eef2f8;font-weight:600;\"><p><br></p></td>");
+                html += QStringLiteral("<td style=\"background-color:#eef2f8;font-weight:600;\">") + rowStyle
+                        + QStringLiteral("</td>");
             else
-                html += QStringLiteral("<td><p><br></p></td>");
+                html += QStringLiteral("<td>") + rowStyle + QStringLiteral("</td>");
         }
         html += QStringLiteral("</tr>");
     }
     html += QStringLiteral("</table><p><br></p>");
     insertAtCursor(QString(), html);
+}
+
+void MainWindow::tablePropertiesDialog()
+{
+    if (!m_editor || m_previewing)
+        return;
+    if (m_mdMode) {
+        showTransientHint(QStringLiteral("Markdown 源码模式请直接编辑表格语法"));
+        return;
+    }
+    QTextTable *table = m_editor->textCursor().currentTable();
+    if (!table) {
+        showTransientHint(QStringLiteral("请先把光标放在表格内"));
+        return;
+    }
+    const QTextTableFormat fmt = table->format();
+    TableStyleProps p;
+    p.percentWidth = fmt.width().type() != QTextLength::FixedLength;
+    p.widthValue = fmt.width().rawValue();
+    if (qAbs(p.widthValue) < 0.01)
+        p.widthValue = 100;
+    p.borderPt = fmt.border();
+    p.borderStyle = fmt.borderStyle();
+    p.borderColor = fmt.borderBrush().color().isValid() ? fmt.borderBrush().color().name(QColor::HexRgb)
+                                                        : QStringLiteral("#808080");
+    p.cellPaddingPx = fmt.cellPadding();
+    QTextBlockFormat bf = table->cellAt(0, 0).firstCursorPosition().blockFormat();
+    if (bf.lineHeightType() == QTextBlockFormat::FixedHeight
+        || bf.lineHeightType() == QTextBlockFormat::MinimumHeight) {
+        p.minRowHeightPx = bf.lineHeight(14.0, 1.0);
+        p.fixedRowHeight = bf.lineHeightType() == QTextBlockFormat::FixedHeight;
+    }
+    if (editTableStyleProps(this, p))
+        applyTableStyle(p);
+}
+
+bool MainWindow::applyTableStyle(const TableStyleProps &props)
+{
+    if (!m_editor || m_previewing)
+        return false;
+    QTextTable *table = m_editor->textCursor().currentTable();
+    if (!table)
+        return false;
+
+    QTextTableFormat fmt = table->format();
+    fmt.setWidth(QTextLength(props.percentWidth ? QTextLength::PercentageLength
+                                                : QTextLength::FixedLength,
+                             props.widthValue));
+    fmt.setBorder(props.borderPt);
+    fmt.setBorderStyle(static_cast<QTextFrameFormat::BorderStyle>(props.borderStyle));
+    fmt.setBorderBrush(QBrush(QColor(props.borderColor)));
+    fmt.setCellPadding(props.cellPaddingPx);
+    fmt.setCellSpacing(0);
+    fmt.setBorderCollapse(true);
+    table->setFormat(fmt);
+
+    // Qt 不序列化 table 整体高度：以各单元格段落固定/最小行高表达，toHtml 与打印均保留
+    QTextBlockFormat bf;
+    const int heightType = props.minRowHeightPx > 0
+                               ? (props.fixedRowHeight ? QTextBlockFormat::FixedHeight
+                                                       : QTextBlockFormat::MinimumHeight)
+                               : QTextBlockFormat::SingleHeight;
+    bf.setLineHeight(props.minRowHeightPx, heightType);
+    for (int r = 0; r < table->rows(); ++r) {
+        for (int c = 0; c < table->columns(); ++c) {
+            QTextTableCell cell = table->cellAt(r, c);
+            if (!cell.isValid())
+                continue;
+            QTextCursor cc = cell.firstCursorPosition();
+            cc.setPosition(cell.lastCursorPosition().position(), QTextCursor::KeepAnchor);
+            cc.mergeBlockFormat(bf);
+        }
+    }
+    onEditorModified();
+    return true;
+}
+
+void MainWindow::decorateSelectionAsMarkdownCode()
+{
+    if (!m_editor || m_previewing)
+        return;
+    QTextCursor cur = m_editor->textCursor();
+    QString code;
+    if (cur.hasSelection()) {
+        code = cur.selectedText();
+    } else if (m_mdMode) {
+        code = cur.block().text();
+    } else {
+        showTransientHint(QStringLiteral("请先选中需要 MD 修饰的代码或配置内容"));
+        return;
+    }
+    // QTextCursor::selectedText() 以 U+2029 表示段落分隔，识别语言与生成 HTML 前统一转为 \n
+    code.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
+    code.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    if (code.trimmed().isEmpty()) {
+        showTransientHint(QStringLiteral("所选内容为空"));
+        return;
+    }
+    const QString lang = Markdown::detectLang(code);
+    if (m_mdMode) {
+        // 已处于围栏代码块内时不重复包裹
+        const QString before = m_editor->toPlainText().left(cur.selectionStart());
+        if (before.lastIndexOf(QStringLiteral("```")) > before.lastIndexOf('\n'))
+            return;
+        const QString fenced = QStringLiteral("```%1\n%2\n```\n").arg(lang, code);
+        cur.insertText(fenced);
+        m_editor->setTextCursor(cur);
+        onEditorModified();
+        showTransientHint(lang.isEmpty() ? QStringLiteral("已修饰为 Markdown 代码块")
+                                         : QStringLiteral("已修饰为 %1 代码块").arg(lang));
+        return;
+    }
+    const QString html = Markdown::renderCode(code, Theme::palette(m_themeKey), lang);
+    cur.insertHtml(html);
+    m_editor->setTextCursor(cur);
+    onEditorModified();
+    showTransientHint(lang.isEmpty() ? QStringLiteral("已一键 MD 修饰")
+                                     : QStringLiteral("已识别为 %1 并完成一键 MD 修饰").arg(lang));
 }
 
 void MainWindow::insertCodeBlockAction()

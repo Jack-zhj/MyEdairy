@@ -2,9 +2,9 @@
 !include "MUI2.nsh"
 
 !define APP_NAME "记事本"
-!define APP_VERSION "2.5"
-!define APP_VERSION_TAG "v2.5"
-!define APP_UPDATE_DATE "2026-12-22"
+!define APP_VERSION "2.6"
+!define APP_VERSION_TAG "v2.6"
+!define APP_UPDATE_DATE "2026-12-24"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyEdairyNotepad"
 
 Name "${APP_NAME} ${APP_VERSION_TAG}"
@@ -16,7 +16,7 @@ SetCompressor /SOLID lzma
 ShowInstDetails show
 ShowUnInstDetails show
 
-VIProductVersion "2.5.0.0"
+VIProductVersion "2.6.0.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP_NAME} ${APP_VERSION_TAG}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APP_NAME} ${APP_VERSION_TAG} 安装程序（更新 ${APP_UPDATE_DATE}）"
 VIAddVersionKey /LANG=2052 "FileVersion" "${APP_VERSION}"

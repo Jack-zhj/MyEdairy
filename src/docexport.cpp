@@ -25,8 +25,11 @@
 #include <QTextDocumentWriter>
 #include <QTextFragment>
 #include <QTextFrame>
+#include <QTextFrameFormat>
 #include <QTextImageFormat>
+#include <QTextLength>
 #include <QTextTable>
+#include <QTextTableFormat>
 #include <QUrl>
 #include <QVector>
 #include <zlib.h>
@@ -521,26 +524,67 @@ struct DocxBuilder {
     {
         const int rows = tbl->rows();
         const int cols = qMax(1, tbl->columns());
-        const int totalW = 9000;
+        const QTextTableFormat fmt = tbl->format();
+        // 宽度：百分比 → pct(5000=100%)，固定像素 → dxa(1px=15twip)
+        int totalW = 9000;
+        QString widthXml = QStringLiteral("<w:tblW w:w=\"9000\" w:type=\"dxa\"/>");
+        if (fmt.width().type() == QTextLength::PercentageLength) {
+            const int pct = qBound(10, qRound(fmt.width().rawValue() * 50), 10000);
+            widthXml = QStringLiteral("<w:tblW w:w=\"%1\" w:type=\"pct\"/>").arg(pct);
+            totalW = qRound(9000.0 * pct / 5000.0);
+        } else if (fmt.width().type() == QTextLength::FixedLength && fmt.width().rawValue() > 0) {
+            totalW = qBound(600, qRound(fmt.width().rawValue() * 15), 60000);
+            widthXml = QStringLiteral("<w:tblW w:w=\"%1\" w:type=\"dxa\"/>").arg(totalW);
+        }
         const int colW = totalW / cols;
-        QString x = QStringLiteral("<w:tbl><w:tblPr><w:tblW w:w=\"%1\" w:type=\"dxa\"/>"
-                                   "<w:tblBorders>"
-                                   "<w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>"
-                                   "<w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>"
-                                   "<w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>"
-                                   "<w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>"
-                                   "<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>"
-                                   "<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>"
-                                   "</w:tblBorders><w:tblCellMar>"
-                                   "<w:top w:w=\"60\" w:type=\"dxa\"/><w:left w:w=\"100\" w:type=\"dxa\"/>"
-                                   "<w:bottom w:w=\"60\" w:type=\"dxa\"/><w:right w:w=\"100\" w:type=\"dxa\"/>"
-                                   "</w:tblCellMar></w:tblPr><w:tblGrid>")
-                    .arg(totalW);
+        // 边框磅值：OOXML w:sz 单位为 1/8 pt
+        const double borderPt = fmt.border();
+        const int borderSz = borderPt > 0 ? qBound(2, qRound(borderPt * 8), 96) : 0;
+        const QColor bc = fmt.borderBrush().color().isValid() ? fmt.borderBrush().color() : QColor(0xBF, 0xBF, 0xBF);
+        const QString borderHex = bc.name(QColor::HexRgb).mid(1).toUpper();
+        const int bs = fmt.borderStyle();
+        QString wordStyle = QStringLiteral("single");
+        if (bs == QTextFrameFormat::BorderStyle_Dashed) wordStyle = QStringLiteral("dashed");
+        else if (bs == QTextFrameFormat::BorderStyle_Dotted) wordStyle = QStringLiteral("dotted");
+        else if (bs == QTextFrameFormat::BorderStyle_Double) wordStyle = QStringLiteral("double");
+        const QString borderVal = borderSz > 0 && bs != QTextFrameFormat::BorderStyle_None ? wordStyle
+                                                                                           : QStringLiteral("none");
+        auto oneBorder = [&](const char *side) {
+            return QStringLiteral("<w:%1 w:val=\"%2\" w:sz=\"%3\" w:space=\"0\" w:color=\"%4\"/>")
+                .arg(QLatin1String(side), borderVal)
+                .arg(borderSz)
+                .arg(borderHex);
+        };
+        const int padTwips = qBound(0, qRound(fmt.cellPadding() * 15), 600);
+        QString x = QStringLiteral("<w:tbl><w:tblPr>%1<w:tblBorders>").arg(widthXml);
+        for (const char *side : {"top", "left", "bottom", "right", "insideH", "insideV"})
+            x += oneBorder(side);
+        x += QStringLiteral("</w:tblBorders><w:tblCellMar>")
+             + QStringLiteral("<w:top w:w=\"%1\" w:type=\"dxa\"/><w:left w:w=\"%1\" w:type=\"dxa\"/>"
+                              "<w:bottom w:w=\"%1\" w:type=\"dxa\"/><w:right w:w=\"%1\" w:type=\"dxa\"/>")
+                   .arg(padTwips)
+             + QStringLiteral("</w:tblCellMar></w:tblPr><w:tblGrid>");
         for (int c = 0; c < cols; ++c)
             x += QStringLiteral("<w:gridCol w:w=\"%1\"/>").arg(colW);
         x += QStringLiteral("</w:tblGrid>");
         for (int r = 0; r < rows; ++r) {
-            x += QStringLiteral("<w:tr>");
+            QString rowPr;
+            if (rows > 0 && cols > 0) {
+                QTextTableCell c0 = tbl->cellAt(r, 0);
+                if (c0.isValid()) {
+                    const QTextBlockFormat bf = c0.firstCursorPosition().blockFormat();
+                    const int ht = bf.lineHeightType();
+                    if (ht == QTextBlockFormat::FixedHeight || ht == QTextBlockFormat::MinimumHeight) {
+                        const int hTwips = qBound(0, qRound(bf.lineHeight(14.0, 1.0) * 15), 9000);
+                        if (hTwips > 0)
+                            rowPr = QStringLiteral("<w:trPr><w:trHeight w:val=\"%1\" w:hRule=\"%2\"/></w:trPr>")
+                                        .arg(hTwips)
+                                        .arg(ht == QTextBlockFormat::FixedHeight ? QStringLiteral("exact")
+                                                                                 : QStringLiteral("atLeast"));
+                    }
+                }
+            }
+            x += QStringLiteral("<w:tr>") + rowPr;
             for (int c = 0; c < cols; ++c) {
                 if (c < tbl->columns()) {
                     QTextTableCell cell = tbl->cellAt(r, c);
@@ -828,15 +872,41 @@ struct RtfBuilder {
             if (child) {
                 if (QTextTable *tbl = qobject_cast<QTextTable *>(child)) {
                     const int cols = qMax(1, tbl->columns());
-                    const int totalTwips = 9360; // 6.5 英寸，单位 twip
+                    const QTextTableFormat fmt = tbl->format();
+                    int totalTwips = 9360; // 6.5 英寸，单位 twip
+                    if (fmt.width().type() == QTextLength::PercentageLength)
+                        totalTwips = qBound(936, qRound(9360.0 * fmt.width().rawValue() / 100.0), 28080);
+                    else if (fmt.width().type() == QTextLength::FixedLength && fmt.width().rawValue() > 0)
+                        totalTwips = qBound(936, qRound(fmt.width().rawValue() * 15), 28080);
                     QVector<int> cellX(cols);
                     for (int c = 0; c < cols; ++c)
                         cellX[c] = totalTwips * (c + 1) / cols;
                     QString grid;
                     for (int c = 0; c < cols; ++c)
                         grid += QStringLiteral("\\cellx%1").arg(cellX[c]);
+                    const double borderPt = fmt.border();
+                    const QString borderRtf = borderPt > 0 && fmt.borderStyle() != QTextFrameFormat::BorderStyle_None
+                        ? QStringLiteral("\\brdrs\\brdrw%1\\brdrc%2\\trbrdrt\\trbrdrl\\trbrdrb\\trbrdrr\\trbrdrh\\trbrdrv")
+                              .arg(qBound(2, qRound(borderPt * 20), 960))
+                              .arg(colorRef(fmt.borderBrush().color().isValid() ? fmt.borderBrush().color()
+                                                                                : QColor(0xBF, 0xBF, 0xBF)))
+                        : QString();
                     for (int r = 0; r < tbl->rows(); ++r) {
-                        body += QStringLiteral("\\trowd\\trgaph108\\trleft0\\trrh280") + grid + QStringLiteral("\n");
+                        int trh = 280;
+                        if (cols > 0) {
+                            QTextTableCell c0 = tbl->cellAt(r, 0);
+                            if (c0.isValid()) {
+                                const QTextBlockFormat bf = c0.firstCursorPosition().blockFormat();
+                                const int ht = bf.lineHeightType();
+                                if (ht == QTextBlockFormat::FixedHeight || ht == QTextBlockFormat::MinimumHeight) {
+                                    const int px = qRound(bf.lineHeight(14.0, 1.0));
+                                    if (px > 0)
+                                        trh = qBound(40, px * 15, 9000);
+                                }
+                            }
+                        }
+                        body += QStringLiteral("\\trowd\\trgaph108\\trleft0\\trrh%1").arg(trh)
+                                + borderRtf + grid + QStringLiteral("\n");
                         for (int c = 0; c < cols; ++c) {
                             QTextTableCell cell = tbl->cellAt(r, c);
                             QString cellPara = QStringLiteral("\\pard\\intbl\\ql\\sa0\\sl240\\slmult1 ");

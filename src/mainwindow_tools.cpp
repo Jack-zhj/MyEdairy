@@ -363,8 +363,8 @@ void MainWindow::lockToTray()
         m_saveTimer->stop();
     flushSave();
     QString err;
-    // 隐藏到托盘前同步落盘，确保进程随后被结束时数据不丢
-    commitVaultSync(&err);
+    // 后台线程加密写回：避免隐藏窗口时同步 PBKDF2 / 大文件打包卡住界面；退出时会等待写盘完成
+    commitVault(&err);
     hide();
 }
 

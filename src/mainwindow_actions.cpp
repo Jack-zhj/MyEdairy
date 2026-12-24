@@ -409,7 +409,6 @@ void MainWindow::importFilesDialog(bool diary, const QString &targetId)
         if (r.kind == QLatin1String("image") && r.readonly)
             data.insert("title", name);
         TreeNode *n = store->add(tryName, nodeKind, parentId, data);
-        store->save();
         if (firstId.isEmpty() && n)
             firstId = n->id;
         ++okCount;
@@ -935,59 +934,107 @@ void MainWindow::doSearch()
     if (!m_searchEdit || !m_searchResults || !m_searchTip)
         return;
     const QString kw = m_searchEdit->text().trimmed();
+    // 每次重新搜索递增令牌，使上一次尚未完成的后台分块结果自动作废
+    ++m_searchToken;
+    if (m_searchTimer) m_searchTimer->stop();
     m_searchResults->clear();
+    m_searchQueue.clear();
+    m_searchCursor = 0;
+    m_searchCount = 0;
+    m_searchKw = kw;
     if (kw.isEmpty()) {
         m_searchTip->setText(QStringLiteral("请输入关键词"));
         return;
     }
-    const int scope = m_searchScope ? m_searchScope->currentIndex() : 0;   // 0 全部 1 日记 2 文档
-    int count = 0;
-    const int kMax = 200;
-    auto scan = [&](TreeStore *store, bool diary) {
-        const QStringList keys = store->nodes.keys();
-        // 按名称排序获得稳定结果
-        QStringList sorted = keys;
-        std::sort(sorted.begin(), sorted.end());
-        for (const QString &id : sorted) {
-            if (count >= kMax)
-                break;
-            TreeNode *n = store->get(id);
-            if (!n || n->kind != (diary ? QLatin1String("diary") : QLatin1String("doc")))
-                continue;
-            QString title = n->data.value("title").toString();
-            QString content = n->data.value("content").toString();
-            int pos = content.indexOf(kw, 0, Qt::CaseInsensitive);
-            bool nameHit = n->name.contains(kw, Qt::CaseInsensitive) || title.contains(kw, Qt::CaseInsensitive);
-            if (pos < 0 && !nameHit)
-                continue;
-            if (pos < 0)
-                pos = 0;
-            addSearchResult(diary, n, nameHit && !content.contains(kw, Qt::CaseInsensitive) ? -1 : pos, kw.size());
-            ++count;
+    m_searchScopeIdx = m_searchScope ? m_searchScope->currentIndex() : 0;   // 0 全部 1 日记 2 文档
+    auto enqueue = [&](TreeStore *store, QChar tag) {
+        if (!store)
+            return;
+        QStringList keys = store->nodes.keys();
+        std::sort(keys.begin(), keys.end());
+        for (const QString &id : keys) {
+            const TreeNode *n = store->get(id);
+            if (n && (n->kind == QLatin1String("diary") || n->kind == QLatin1String("doc")))
+                m_searchQueue.append(QString(tag) + id);
         }
     };
-    if (scope == 0 || scope == 1)
-        scan(m_diary, true);
-    if (scope == 0 || scope == 2)
-        scan(m_doc, false);
-    m_searchTip->setText(count == 0 ? QStringLiteral("没有找到匹配「%1」的内容").arg(kw)
-                                    : QStringLiteral("找到 %1 条结果%2（点击可直接打开）")
-                                          .arg(count).arg(count >= kMax ? QStringLiteral("（仅显示前 200 条）") : QString()));
+    if (m_searchScopeIdx == 0 || m_searchScopeIdx == 1)
+        enqueue(m_diary, QLatin1Char('d'));
+    if (m_searchScopeIdx == 0 || m_searchScopeIdx == 2)
+        enqueue(m_doc, QLatin1Char('c'));
+    m_searchTip->setText(QStringLiteral("正在搜索「%1」…").arg(kw));
+    if (m_searchTimer)
+        m_searchTimer->start();
+    else
+        onSearchChunk();
 }
 
-void MainWindow::addSearchResult(bool diary, TreeNode *node, int startPos, int len)
+void MainWindow::onSearchChunk()
+{
+    const qint64 token = m_searchToken;
+    const QString kw = m_searchKw;
+    if (kw.isEmpty() || token != m_searchToken)
+        return;
+    const int kMax = 200;
+    const int kChunk = qMax(12, qMin(64, m_searchQueue.size() / 8));
+    int processed = 0;
+    while (m_searchCursor < m_searchQueue.size() && processed < kChunk && m_searchCount < kMax) {
+        const QString entry = m_searchQueue.at(m_searchCursor++);
+        ++processed;
+        const bool diary = entry.startsWith(QLatin1Char('d'));
+        TreeStore *store = diary ? m_diary : m_doc;
+        TreeNode *n = store ? store->get(entry.mid(1)) : nullptr;
+        if (!n)
+            continue;
+        const QString title = n->data.value("title").toString();
+        const QString content = n->data.value("content").toString();
+        const int pos = content.indexOf(kw, 0, Qt::CaseInsensitive);
+        const bool nameHit = n->name.contains(kw, Qt::CaseInsensitive)
+                             || title.contains(kw, Qt::CaseInsensitive);
+        if (pos < 0 && !nameHit)
+            continue;
+        QString snippet;
+        if (pos >= 0 && !content.isEmpty()) {
+            const int from = qMax(0, pos - 30);
+            snippet = content.mid(from, kw.size() + 80).simplified();
+            snippet.replace('\n', ' ');
+        }
+        addSearchResult(diary, n, pos, kw.size(), snippet);
+        ++m_searchCount;
+    }
+    if (m_searchCount >= kMax || m_searchCursor >= m_searchQueue.size()) {
+        if (m_searchTip) {
+            m_searchTip->setText(m_searchCount == 0 ? QStringLiteral("没有找到匹配「%1」的内容").arg(kw)
+                                                    : QStringLiteral("找到 %1 条结果%2（点击可直接打开）")
+                                                          .arg(m_searchCount)
+                                                          .arg(m_searchCount >= kMax
+                                                                   ? QStringLiteral("（仅显示前 200 条）")
+                                                                   : QString()));
+        }
+        return;
+    }
+    if (m_searchTimer)
+        m_searchTimer->start();
+    else
+        onSearchChunk();
+}
+
+void MainWindow::addSearchResult(bool diary, TreeNode *node, int startPos, int len,
+                                 const QString &snippetIn)
 {
     if (!m_searchResults || !node)
         return;
     QString title = node->data.value("title").toString();
     if (title.isEmpty())
         title = node->name;
-    QString snippet;
-    const QString content = node->data.value("content").toString();
-    if (startPos >= 0 && !content.isEmpty()) {
-        int from = qMax(0, startPos - 30);
-        snippet = content.mid(from, len + 80).simplified();
-        snippet.replace('\n', ' ');
+    QString snippet = snippetIn;
+    if (snippet.isEmpty() && startPos >= 0) {
+        const QString content = node->data.value("content").toString();
+        if (!content.isEmpty()) {
+            const int from = qMax(0, startPos - 30);
+            snippet = content.mid(from, len + 80).simplified();
+            snippet.replace('\n', ' ');
+        }
     }
     QString prefix = diary ? QStringLiteral("📅 日记") : QStringLiteral("📄 文档");
     QString text = QStringLiteral("%1　%2").arg(prefix, title);

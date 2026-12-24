@@ -3,6 +3,7 @@
 
 #include <QHash>
 #include <QJsonObject>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -15,6 +16,7 @@ struct TreeNode {
     QString kind;      // folder / diary / doc
     QString parent;    // 空 = null（根节点）
     QJsonObject data;
+    int contentLen = 0;   // 正文纯文本长度缓存，避免统计时反复拷贝大字符串
     qint64 createdAt = 0;
     qint64 updatedAt = 0;
 
@@ -54,6 +56,9 @@ public:
 private:
     void load(const QString &rootName);
     QString parentOf(const TreeNode *n) const;
+    void invalidateNodeCache(const QString &id = QString());
+    QHash<QString, QByteArray> m_nodeJsonCache;
+    QSet<QString> m_dirtyNodes;
 };
 
 #endif // NOTEPAD_TREEMODEL_H

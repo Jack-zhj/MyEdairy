@@ -108,6 +108,11 @@ MainWindow::MainWindow(const AppPaths &paths, const QJsonObject &account,
             m_saveState->clear();
     });
 
+    m_searchTimer = new QTimer(this);
+    m_searchTimer->setSingleShot(true);
+    m_searchTimer->setInterval(0);
+    connect(m_searchTimer, &QTimer::timeout, this, &MainWindow::onSearchChunk);
+
     m_vaultTimer = new QTimer(this);
     m_vaultTimer->setSingleShot(true);
     // 空闲 6 秒后再后台加密写回，避免连续编辑时反复做 PBKDF2 + 全量打包
@@ -167,9 +172,10 @@ MainWindow::MainWindow(const AppPaths &paths, const QJsonObject &account,
     addSc(QKeySequence("Ctrl+S"), [this]() {
         flushSave();
         QString msg;
-        if (commitVaultSync(&msg))
-            m_saveState->setText(QStringLiteral("已加密保存 %1").arg(QTime::currentTime().toString("HH:mm:ss")));
-        else
+        // 后台线程加密写回，避免大仓库 PBKDF2 / 打包时界面卡死
+        if (commitVault(&msg))
+            showTransientHint(QStringLiteral("正在后台加密保存…"));
+        else if (!msg.isEmpty())
             message(QStringLiteral("保存失败"), msg);
     });
     addSc(QKeySequence("Ctrl+F"), [this]() { goModule(QStringLiteral("search")); });
@@ -178,6 +184,8 @@ MainWindow::MainWindow(const AppPaths &paths, const QJsonObject &account,
     addSc(QKeySequence("Ctrl+Shift+P"), [this]() { togglePreview(); });
     addSc(QKeySequence("Ctrl+Shift+G"), [this]() { insertImageDialog(); });
     addSc(QKeySequence("Ctrl+Shift+T"), [this]() { insertTableDialog(); });
+    addSc(QKeySequence("Ctrl+Shift+R"), [this]() { tablePropertiesDialog(); });
+    addSc(QKeySequence("Ctrl+Shift+M"), [this]() { decorateSelectionAsMarkdownCode(); });
     addSc(QKeySequence("Ctrl+Shift+E"), [this]() { exportEncryptedDialog(); });
     addSc(QKeySequence("Ctrl+Shift+I"), [this]() { importEncryptedDialog(); });
     addSc(QKeySequence("F11"), [this]() { toggleFocusFullscreen(); });
@@ -429,6 +437,7 @@ void MainWindow::shutdown()
     m_shutdownDone = true;
     if (m_saveTimer) m_saveTimer->stop();
     if (m_vaultTimer) m_vaultTimer->stop();
+    if (m_searchTimer) m_searchTimer->stop();
     if (m_dirty && m_editingNode && !m_previewing)
         saveCurrentNode();
     if (m_diary) m_diary->save();
@@ -621,7 +630,11 @@ void MainWindow::buildMenuBar(QVBoxLayout *rootLay)
     addSep(edit);
     connect(addAct(edit, QStringLiteral("插入图片…"), QKeySequence("Ctrl+Shift+G")), &QAction::triggered, this, &MainWindow::insertImageDialog);
     connect(addAct(edit, QStringLiteral("插入表格…"), QKeySequence("Ctrl+Shift+T")), &QAction::triggered, this, &MainWindow::insertTableDialog);
+    connect(addAct(edit, QStringLiteral("表格属性（宽高 / 边框磅值）…"), QKeySequence("Ctrl+Shift+R")), &QAction::triggered,
+            this, &MainWindow::tablePropertiesDialog);
     connect(addAct(edit, QStringLiteral("插入代码块")), &QAction::triggered, this, &MainWindow::insertCodeBlockAction);
+    connect(addAct(edit, QStringLiteral("一键 MD 代码修饰"), QKeySequence("Ctrl+Shift+M")), &QAction::triggered,
+            this, &MainWindow::decorateSelectionAsMarkdownCode);
     connect(addAct(edit, QStringLiteral("格式刷"), QKeySequence("Ctrl+Shift+C")), &QAction::triggered, this,
             [this]() { toggleFormatBrush(false); });
     connect(addAct(edit, QStringLiteral("清除格式")), &QAction::triggered, this, &MainWindow::clearFormat);
@@ -701,6 +714,7 @@ void MainWindow::buildMenuBar(QVBoxLayout *rootLay)
                                "Ctrl+S 立即加密保存　　Ctrl+F 搜索<br>"
                                "Ctrl+I 导入文件　　Ctrl+P 打印<br>"
                                "Ctrl+Shift+G 插入图片　　Ctrl+Shift+T 插入表格<br>"
+                               "Ctrl+Shift+R 表格属性　　Ctrl+Shift+M 一键 MD 代码修饰<br>"
                                "Ctrl+Shift+P 预览/编辑　　Ctrl+B 粗体　　Ctrl+U 下划线<br>"
                                "F11 专注全屏　　Esc 退出全屏"));
     });
@@ -1024,6 +1038,8 @@ QWidget *MainWindow::buildEditorWorkspace()
         if (!commitVault(&err))
             message(QStringLiteral("保存失败"), err);
     });
+    connect(m_editor, &RichTextEdit::tablePropertiesRequested, this, [this]() { tablePropertiesDialog(); });
+    connect(m_editor, &RichTextEdit::mdCodeDecorationRequested, this, [this]() { decorateSelectionAsMarkdownCode(); });
     connect(m_editor, &QTextEdit::cursorPositionChanged, this, [this]() {
         // 拖选时每移动一个像素都会触发，节流到 45ms 合并刷新，避免选择卡顿
         if (m_fmtTimer) m_fmtTimer->start();
@@ -1524,13 +1540,13 @@ void MainWindow::refreshStats()
     for (const TreeNode &n : m_diary->nodes) {
         if (n.kind == QLatin1String("diary")) {
             ++diaryCount;
-            words += n.data.value("content").toString().size();
+            words += n.contentLen;
         }
     }
     for (const TreeNode &n : m_doc->nodes) {
         if (n.kind == QLatin1String("doc")) {
             ++docCount;
-            words += n.data.value("content").toString().size();
+            words += n.contentLen;
         }
     }
     if (m_statDiary) m_statDiary->setText(QString::number(diaryCount));

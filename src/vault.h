@@ -46,6 +46,8 @@ QStringList dataDirs();
 QJsonObject collect(const QString &workdir);
 int restore(const QJsonObject &payload, const QString &workdir);
 int purgePlaintext(const QString &workdir);
+// 清空「原文件 / 图片」Base64 收集缓存（还原或清理明文后调用）
+void clearCollectCache();
 
 // Config.ini（eDiary 风格轻量配置）
 QString readIniValue(const QString &iniPath, const QString &section, const QString &key);

@@ -38,6 +38,18 @@ struct AppPaths {
     QString vaultPath;   // 当前加密仓库 .data
 };
 
+// 表格属性（宽度 / 高度 / 边框磅值与样式 / 内边距），单位：宽度百分比或 px、行高 px、边框 pt
+struct TableStyleProps {
+    bool percentWidth = true;
+    double widthValue = 100;      // 百分比 % 或固定像素 px
+    double borderPt = 1.0;        // 边框磅值（pt），0 = 无边框
+    QString borderColor = QStringLiteral("#808080");
+    int borderStyle = 3;          // QTextFrameFormat::BorderStyle
+    double cellPaddingPx = 4;     // 单元格内边距 px
+    double minRowHeightPx = 0;    // 行高 px，0 = 自动
+    bool fixedRowHeight = false;  // true = 固定行高，false = 最小行高
+};
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
@@ -143,8 +155,11 @@ private:
     void applyFontSizeToSelection(int px);
     void insertImageDialog();
     void insertTableDialog();
+    void tablePropertiesDialog();
+    bool applyTableStyle(const TableStyleProps &props);
     void insertCodeBlockAction();
     void insertMarkdownTemplate();
+    void decorateSelectionAsMarkdownCode();
     void insertAtCursor(const QString &plain, const QString &html = QString());
     void updateFormatButtons();
     void toggleFormatBrush(bool sticky = false);
@@ -158,7 +173,9 @@ private:
 
     // ---------------- 搜索
     void doSearch();
-    void addSearchResult(bool diary, TreeNode *node, int startPos, int len);
+    void onSearchChunk();
+    void addSearchResult(bool diary, TreeNode *node, int startPos, int len,
+                         const QString &snippet = QString());
 
     // ---------------- 导入导出与仓库
     QString prepareImportTarget(bool diary, const QString &targetId, bool *targetIsFile = nullptr);
@@ -287,6 +304,13 @@ private:
     QComboBox *m_searchScope = nullptr;
     QListWidget *m_searchResults = nullptr;
     QLabel *m_searchTip = nullptr;
+    QTimer *m_searchTimer = nullptr;   // 分块异步搜索，防止大文件全文扫描卡死 UI
+    QString m_searchKw;
+    int m_searchScopeIdx = 0;
+    int m_searchCount = 0;
+    qint64 m_searchToken = 0;
+    QStringList m_searchQueue;         // "d:<id>" / "c:<id>"
+    int m_searchCursor = 0;
 
     // 设置页
     QLabel *m_setAccount = nullptr;

@@ -164,7 +164,8 @@ QPushButton#modeBtn:hover{border-color:$focus;background:$hover;}
 #fmtBar{background:$soft;border:1px solid $lineSoft;border-radius:8px;}
 QPushButton#fmtBtnBold,QPushButton#fmtBtnItalic,QPushButton#fmtBtnUnderline,
 QPushButton#fmtColor,QPushButton#fmtBg,QPushButton#fmtBrush,QPushButton#fmtClear,
-QPushButton#fmtMd,QPushButton#fmtCode,QPushButton#fmtImg,QPushButton#fmtTable{
+QPushButton#fmtMd,QPushButton#fmtCode,QPushButton#fmtImg,QPushButton#fmtTable,
+QPushButton#fmtTableProps,QPushButton#fmtMdCode{
     border:1px solid transparent;background:transparent;color:$text;border-radius:5px;
     min-width:26px;min-height:24px;font-size:12px;padding:1px 5px;}
 QPushButton#fmtBtnBold{font-weight:700;font-size:13px;}
@@ -178,13 +179,16 @@ QPushButton#fmtMd{font-size:11px;font-weight:600;padding:1px 8px;}
 QPushButton#fmtCode{font-size:11px;color:$text;padding:1px 8px;}
 QPushButton#fmtImg{font-size:11px;color:$link;padding:1px 8px;}
 QPushButton#fmtTable{font-size:11px;color:$link;padding:1px 8px;}
+QPushButton#fmtTableProps{font-size:11px;color:$link;padding:1px 8px;}
+QPushButton#fmtMdCode{font-size:11px;color:$link;padding:1px 8px;}
 QPushButton#fmtBtnBold:hover,QPushButton#fmtBtnItalic:hover,QPushButton#fmtBtnUnderline:hover,
 QPushButton#fmtColor:hover,QPushButton#fmtBg:hover,QPushButton#fmtBrush:hover,QPushButton#fmtClear:hover,
 QPushButton#fmtMd:hover,QPushButton#fmtCode:hover,QPushButton#fmtImg:hover,
-QPushButton#fmtTable:hover{background:$hoverSoft;}
+QPushButton#fmtTable:hover,QPushButton#fmtTableProps:hover,QPushButton#fmtMdCode:hover{background:$hoverSoft;}
 QPushButton#fmtBtnBold:disabled,QPushButton#fmtBtnItalic:disabled,QPushButton#fmtBtnUnderline:disabled,
 QPushButton#fmtColor:disabled,QPushButton#fmtBg:disabled,QPushButton#fmtBrush:disabled,QPushButton#fmtClear:disabled,
-QPushButton#fmtMd:disabled,QPushButton#fmtCode:disabled,QPushButton#fmtImg:disabled,QPushButton#fmtTable:disabled{
+QPushButton#fmtMd:disabled,QPushButton#fmtCode:disabled,QPushButton#fmtImg:disabled,QPushButton#fmtTable:disabled,
+QPushButton#fmtTableProps:disabled,QPushButton#fmtMdCode:disabled{
     color:$sub;background:transparent;}
 QPushButton#fmtBtnBold:checked,QPushButton#fmtBtnItalic:checked,
 QPushButton#fmtBtnUnderline:checked,QPushButton#fmtBrush:checked,
