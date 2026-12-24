@@ -165,6 +165,30 @@ void autoBackup(const QString &vaultPath, int keep)
     }
 }
 
+bool backupIfChanged(const QString &vaultPath, int keep)
+{
+    QFileInfo vf(vaultPath);
+    if (!vf.exists())
+        return false;
+    // 最新备份与当前仓库的修改时间、体积完全一致 → 数据未变化，不重复生成
+    QDir bd(backupDir(vaultPath));
+    if (bd.exists()) {
+        QFileInfoList entries = bd.entryInfoList(QStringList() << QStringLiteral("*.data"),
+                                                 QDir::Files, QDir::Time);
+        std::sort(entries.begin(), entries.end(), [](const QFileInfo &a, const QFileInfo &b) {
+            return a.lastModified() > b.lastModified();
+        });
+        if (!entries.isEmpty()) {
+            const QFileInfo &latest = entries.first();
+            if (latest.size() == vf.size()
+                && latest.lastModified().toMSecsSinceEpoch() == vf.lastModified().toMSecsSinceEpoch())
+                return false;
+        }
+    }
+    autoBackup(vaultPath, keep);
+    return true;
+}
+
 bool save(const QJsonObject &payload, const QString &password, const QString &path,
           QString *err, const std::function<void(double)> &progress)
 {
@@ -199,8 +223,9 @@ bool save(const QJsonObject &payload, const QString &password, const QString &pa
     QByteArray raw = QJsonDocument(payload).toJson(QJsonDocument::Compact);
 
     QDir().mkpath(QFileInfo(path).absolutePath());
-    autoBackup(path);
 
+    // 自动保存只写仓库，不再每次增删改都生成备份；
+    // 备份改为关闭窗口时生成（见 MainWindow::lockToTray / shutdown → backupIfChanged）。
     QSaveFile out(path);
     out.setDirectWriteFallback(true);
     if (!out.open(QIODevice::WriteOnly))

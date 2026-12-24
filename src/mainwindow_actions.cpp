@@ -773,6 +773,8 @@ void MainWindow::importEncryptedDialog()
     files.insert("account.json", QString::fromUtf8(QJsonDocument(m_account).toJson(QJsonDocument::Indented)));
     payload.insert("files", files);
 
+    // 替换整个仓库属于破坏性操作：覆盖前强制留一份旧仓库备份（保留最近 3 份）
+    Vault::autoBackup(m_paths.vaultPath, 3);
     if (!Vault::save(payload, m_password, m_paths.vaultPath, &err)) {
         message(QStringLiteral("导入失败"), QStringLiteral("无法写入当前仓库：%1").arg(err));
         return;
@@ -803,8 +805,8 @@ void MainWindow::showVaultInfo()
         flushSave();
     VaultInfo vi = Vault::info(m_paths.vaultPath);
     QStringList backups = Vault::listBackups(m_paths.vaultPath);
-    QString backupText = backups.isEmpty() ? QStringLiteral("（暂无，覆盖保存前会自动生成）")
-                                           : QStringLiteral("共 %1 份，保留最近 8 份（位于同级 Backup 目录）").arg(backups.size());
+    QString backupText = backups.isEmpty() ? QStringLiteral("（暂无，关闭窗口时自动生成）")
+                                           : QStringLiteral("共 %1 份，保留最近 3 份（关闭窗口时备份一次，位于同级 Backup 目录）").arg(backups.size());
     message(QStringLiteral("加密仓库信息"),
             QStringLiteral("<b>当前仓库文件</b><br>%1<br><br>"
                            "<b>体积</b>：%2　　<b>修改时间</b>：%3<br>"
@@ -908,6 +910,7 @@ void MainWindow::changePasswordDialog()
         QJsonObject files = payload.value("files").toObject();
         files.insert("account.json", QString::fromUtf8(QJsonDocument(newAcc).toJson(QJsonDocument::Indented)));
         payload.insert("files", files);
+        Vault::autoBackup(m_paths.vaultPath, 3);   // 重新加密前保留旧密码仓库快照
         if (!Vault::save(payload, p1, m_paths.vaultPath, &verr)) {
             err->setText(QStringLiteral("仓库重加密失败：%1").arg(verr));
             return;

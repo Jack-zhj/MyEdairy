@@ -428,6 +428,12 @@ void MainWindow::onVaultWritten(bool ok, const QString &err, bool clearPlain)
         const bool cp = m_vaultClearPending;
         m_vaultClearPending = false;
         commitVault(nullptr, cp);
+        return;
+    }
+    // 关闭窗口触发的写回：全部落盘完成后再生成当日/当次快照备份
+    if (ok && m_backupAfterVault) {
+        m_backupAfterVault = false;
+        Vault::backupIfChanged(m_paths.vaultPath);
     }
 }
 
@@ -450,8 +456,11 @@ void MainWindow::shutdown()
     }
     saveUiConfig();   // 必须在清除明文之前写入，否则工作目录会残留 界面配置.json
     QString err;
+    m_backupAfterVault = false;
     if (!commitVaultSync(&err, true))
         fprintf(stderr, "final vault commit failed: %s\n", err.toUtf8().constData());
+    else
+        Vault::backupIfChanged(m_paths.vaultPath);   // 退出（关闭窗口）时备份，仅保留最近 3 份
     if (m_tray) m_tray->hide();
 }
 
@@ -1615,7 +1624,7 @@ void MainWindow::goModule(const QString &module)
         if (m_setVault) {
             VaultInfo vi = Vault::info(m_paths.vaultPath);
             int backups = Vault::listBackups(m_paths.vaultPath).size();
-            m_setVault->setText(QStringLiteral("位置：%1\n体积：%2　　修改时间：%3　　自动备份：%4 份（保留最近 8 份，位于同级 Backup 目录）\n"
+            m_setVault->setText(QStringLiteral("位置：%1\n体积：%2　　修改时间：%3　　自动备份：%4 份（关闭窗口时备份一次，保留最近 3 份，位于同级 Backup 目录）\n"
                                                "加密：PBKDF2-HMAC-SHA256（20 万次）派生密钥 + AES-128-CBC + HMAC-SHA256")
                                     .arg(QDir::toNativeSeparators(vi.path), vi.sizeText, vi.mtimeText).arg(backups));
         }

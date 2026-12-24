@@ -67,9 +67,20 @@ int main(int argc, char **argv)
     QJsonObject bad;
     CHECK(!Vault::load(vpath, "wrong", &bad, &err), "DEDV1 错误密码被拒绝");
     CHECK(QFileInfo::exists(vpath), "仓库文件存在");
-    Vault::save(payload, "pa55中文", vpath, &err);   // 覆盖一次触发自动备份
+    Vault::save(payload, "pa55中文", vpath, &err);   // 普通自动保存不再触发备份
     QString bakDir = Vault::backupDir(vpath);
-    CHECK(QDir(bakDir).exists() && !QDir(bakDir).entryList(QDir::Files).isEmpty(), "自动备份生成");
+    CHECK(!QDir(bakDir).exists() || QDir(bakDir).entryList(QStringList() << QStringLiteral("*.data"), QDir::Files).isEmpty(),
+          "普通保存不生成备份");
+    // 关闭窗口备份：每次生成一份快照，目录仅保留最近 3 份
+    for (int i = 0; i < 5; ++i) {
+        Vault::save(payload, "pa55中文", vpath, &err);
+        Vault::autoBackup(vpath, 3);
+    }
+    const int bakCnt = QDir(bakDir).entryList(QStringList() << QStringLiteral("*.data"), QDir::Files).size();
+    CHECK(QDir(bakDir).exists() && bakCnt == 3, "关闭窗口备份仅保留最近 3 份");
+    CHECK(!Vault::backupIfChanged(vpath, 3), "仓库内容未变化时不重复生成备份");
+    Vault::save(payload, "pa55中文", vpath, &err);
+    CHECK(Vault::backupIfChanged(vpath, 3), "仓库变化后关闭窗口生成新备份");
 
     // 4. 账号
     QJsonObject acc = Account::make("lanzj", "secret123", "你母亲的名字是？", "  Zhang   San ");

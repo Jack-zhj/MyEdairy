@@ -31,7 +31,10 @@ bool isVault(const QString &path);
 VaultInfo info(const QString &path);
 QString backupDir(const QString &vaultPath);
 QStringList listBackups(const QString &vaultPath);
-void autoBackup(const QString &vaultPath, int keep = 8);
+// 立即生成一份仓库快照备份（仅保留最近 keep 份，默认 3 份）
+void autoBackup(const QString &vaultPath, int keep = 3);
+// 关闭窗口时调用：仓库自上次备份后无变化则跳过，避免重复快照挤掉有效历史
+bool backupIfChanged(const QString &vaultPath, int keep = 3);
 
 bool save(const QJsonObject &payload, const QString &password, const QString &path,
           QString *err, const std::function<void(double)> &progress = nullptr);

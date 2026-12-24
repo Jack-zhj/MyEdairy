@@ -206,8 +206,8 @@ int main(int argc, char **argv)
         shot(&ad, shotDir + "/00c_login.png");
         CHECK(ad.height() <= 540, "登录/注册窗口高度紧凑（<=540px）");
         CHECK(ad.findChild<QWidget *>("authBar") != nullptr, "登录窗口使用紧凑自定义标题栏");
-        CHECK(ad.windowTitle().contains(QStringLiteral("v2.7")) && ad.windowTitle().contains(QStringLiteral("记事本")),
-              "登录窗口标题显示版本号 v2.7");
+        CHECK(ad.windowTitle().contains(QStringLiteral("v2.8")) && ad.windowTitle().contains(QStringLiteral("记事本")),
+              "登录窗口标题显示版本号 v2.8");
         ad.close();
     }
 
@@ -226,12 +226,12 @@ int main(int argc, char **argv)
     win->resize(1320, 840);
     win->show();
     pump(300);
-    CHECK(win->windowTitle().contains(QStringLiteral("v2.7")),
-          "登录后主窗口标题显示版本号 v2.7");
+    CHECK(win->windowTitle().contains(QStringLiteral("v2.8")),
+          "登录后主窗口标题显示版本号 v2.8");
     {
         bool homeHasVersion = false;
         for (QLabel *l : win->findChildren<QLabel *>())
-            if (l->text().contains(QStringLiteral("v2.7")) && l->text().contains(QStringLiteral("更新日期")))
+            if (l->text().contains(QStringLiteral("v2.8")) && l->text().contains(QStringLiteral("更新日期")))
                 homeHasVersion = true;
         CHECK(homeHasVersion, "登录后首页显示版本号与更新日期");
     }

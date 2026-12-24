@@ -691,6 +691,7 @@ void AuthDialog::onRecover()
         files.insert("account.json", QString::fromUtf8(QJsonDocument(newAcc).toJson(QJsonDocument::Indented)));
         payload.insert("files", files);
         QString err;
+        Vault::autoBackup(m_vaultPath, 3);   // 重置密码重加密前保留旧仓库快照
         if (!Vault::save(payload, p1, m_vaultPath, &err)) {
             // 回滚账号文件
             QSaveFile out(QDir(m_workDir).filePath("account.json"));

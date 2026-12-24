@@ -11,11 +11,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "MyEdairy"
       VALUE "FileDescription", "记事本 (C++/Qt5)"
-      VALUE "FileVersion", "2.7"
+      VALUE "FileVersion", "2.8"
       VALUE "InternalName", "NotepadCpp"
       VALUE "OriginalFilename", "记事本.exe"
-      VALUE "ProductName", "记事本 v2.7"
-      VALUE "ProductVersion", "2.7"
+      VALUE "ProductName", "记事本 v2.8"
+      VALUE "ProductVersion", "2.8"
     END
   END
   BLOCK "VarFileInfo"

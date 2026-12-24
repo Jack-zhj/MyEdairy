@@ -255,6 +255,7 @@ private:
     bool m_vaultBusy = false;
     bool m_vaultPending = false;
     bool m_vaultClearPending = false;
+    bool m_backupAfterVault = false;   // 关闭窗口：本次加密写回完成后生成一份备份（仅保留最近 3 份）
     bool m_vaultLastOk = true;
     QString m_vaultLastError;
 
