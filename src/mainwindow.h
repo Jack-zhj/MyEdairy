@@ -16,6 +16,7 @@ class QLineEdit;
 class QListWidget;
 class QMenu;
 class QPushButton;
+class QSplitter;
 class QStackedWidget;
 class QSystemTrayIcon;
 class QTimer;
@@ -23,6 +24,8 @@ class QTreeWidget;
 class QTreeWidgetItem;
 class QVBoxLayout;
 class CalendarPanel;
+class KeywordHighlightDelegate;
+class NodeTreeWidget;
 class RichTextEdit;
 class TitleBar;
 class TreeStore;
@@ -113,6 +116,9 @@ private:
     void quitApp();
     void expandActiveTree(bool expand);
     void refreshCurrentView();
+    void applySidebarWidth();
+    void toggleSidebarCollapsed(bool collapsed = true, bool persist = true);
+    void onSidebarSplitterMoved(int pos, int index);
 
     // ---------------- 树
     void rebuildTree(bool diary);
@@ -122,6 +128,8 @@ private:
     void onTreeClicked(bool diary, QTreeWidgetItem *item);
     QMenu *buildTreeMenu(bool diary, const QPoint &pos);
     void showTreeMenu(bool diary, const QPoint &pos);
+    void handleTreeDrop(bool diary, const QStringList &nodeIds, const QString &targetId);
+    QString pickDirectoryDialog(bool diary, const QString &excludeId);
     void newDiaryForDate(const QDate &date, bool openIt);
     void newDiaryAction();
     void newDocAction(bool folder);
@@ -176,6 +184,10 @@ private:
     void onSearchChunk();
     void addSearchResult(bool diary, TreeNode *node, int startPos, int len,
                          const QString &snippet = QString());
+    void applySearchHighlight();
+    void highlightTreeKeyword(bool diary, const QString &kw);
+    void highlightEditorKeyword(const QString &kw, int preferredPos = -1);
+    void clearEditorHighlight();
 
     // ---------------- 导入导出与仓库
     QString prepareImportTarget(bool diary, const QString &targetId, bool *targetIsFile = nullptr);
@@ -267,9 +279,14 @@ private:
     // 编辑工作区
     QWidget *m_diarySidebar = nullptr;
     QWidget *m_docSidebar = nullptr;
+    QSplitter *m_sideSplitter = nullptr;
+    QPushButton *m_sideToggleBtn = nullptr;
+    QPushButton *m_sideExpandBtn = nullptr;
     CalendarPanel *m_calendar = nullptr;
-    QTreeWidget *m_diaryTree = nullptr;
-    QTreeWidget *m_docTree = nullptr;
+    NodeTreeWidget *m_diaryTree = nullptr;
+    NodeTreeWidget *m_docTree = nullptr;
+    KeywordHighlightDelegate *m_diaryTreeDelegate = nullptr;
+    KeywordHighlightDelegate *m_docTreeDelegate = nullptr;
     QLineEdit *m_diaryFilter = nullptr;
     QLineEdit *m_docFilter = nullptr;
 
@@ -303,6 +320,7 @@ private:
     QLineEdit *m_searchEdit = nullptr;
     QComboBox *m_searchScope = nullptr;
     QListWidget *m_searchResults = nullptr;
+    KeywordHighlightDelegate *m_searchResultDelegate = nullptr;
     QLabel *m_searchTip = nullptr;
     QTimer *m_searchTimer = nullptr;   // 分块异步搜索，防止大文件全文扫描卡死 UI
     QString m_searchKw;
@@ -319,10 +337,18 @@ private:
     QComboBox *m_themeCombo = nullptr;
     QComboBox *m_fontCombo = nullptr;
 
-    // 响应式尺寸（随窗口宽度调整）
+    // 响应式尺寸（随窗口宽度调整；用户拖拽后保留自定义宽度）
     int m_sidebarWidth = 272;
     int m_navWidth = 60;
     int m_layoutTier = -1;
+    bool m_sidebarUserResized = false;
+    bool m_sidebarCollapsed = false;
+    bool m_applyingSidebarWidth = false;
+    bool m_splitterDragging = false;
+
+    // 检索命中高亮
+    QString m_highlightKw;
+    int m_highlightPos = -1;
 
     QSystemTrayIcon *m_tray = nullptr;
 };

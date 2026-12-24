@@ -15,6 +15,7 @@
 #include <QComboBox>
 #include <QApplication>
 #include <QBuffer>
+#include <QColor>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -32,7 +33,9 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QTextBlock>
+#include <QTextCursor>
 #include <QTextDocument>
+#include <QTextEdit>
 #include <QTextFragment>
 #include <QTextImageFormat>
 #include <QTimer>
@@ -942,6 +945,7 @@ void MainWindow::doSearch()
     m_searchCursor = 0;
     m_searchCount = 0;
     m_searchKw = kw;
+    applySearchHighlight();
     if (kw.isEmpty()) {
         m_searchTip->setText(QStringLiteral("请输入关键词"));
         return;
@@ -1043,5 +1047,73 @@ void MainWindow::addSearchResult(bool diary, TreeNode *node, int startPos, int l
     auto *item = new QListWidgetItem(text, m_searchResults);
     item->setData(Qt::UserRole, diary ? QStringLiteral("diary") : QStringLiteral("doc"));
     item->setData(Qt::UserRole + 1, node->id);
+    item->setData(Qt::UserRole + 2, startPos);
     item->setToolTip(node->name);
+}
+
+// ============================================================ 检索高亮
+
+void MainWindow::applySearchHighlight()
+{
+    if (m_searchResultDelegate)
+        m_searchResultDelegate->setKeyword(m_searchKw);
+    if (m_diaryTreeDelegate)
+        m_diaryTreeDelegate->setKeyword(m_searchKw);
+    if (m_docTreeDelegate)
+        m_docTreeDelegate->setKeyword(m_searchKw);
+}
+
+void MainWindow::clearEditorHighlight()
+{
+    m_highlightKw.clear();
+    m_highlightPos = -1;
+    if (m_editor)
+        m_editor->setExtraSelections(QList<QTextEdit::ExtraSelection>());
+}
+
+void MainWindow::highlightEditorKeyword(const QString &kw, int preferredPos)
+{
+    m_highlightKw = kw.trimmed();
+    m_highlightPos = preferredPos;
+    if (!m_editor)
+        return;
+    QList<QTextEdit::ExtraSelection> sels;
+    if (m_highlightKw.isEmpty()) {
+        m_editor->setExtraSelections(sels);
+        return;
+    }
+    QTextCharFormat fmt;
+    fmt.setBackground(QColor(255, 224, 120));
+    fmt.setForeground(QColor(110, 42, 0));
+    QTextCursor first;
+    int from = 0;
+    const int kMax = 200;
+    while (sels.size() < kMax) {
+        QTextCursor found = m_editor->document()->find(m_highlightKw, from);
+        if (found.isNull())
+            break;
+        QTextEdit::ExtraSelection es;
+        es.cursor = found;
+        es.format = fmt;
+        sels.append(es);
+        if (first.isNull()
+            || (preferredPos >= 0
+                && qAbs(found.selectionStart() - preferredPos) < qAbs(first.selectionStart() - preferredPos)))
+            first = found;
+        from = found.selectionEnd();
+        if (from <= found.selectionStart())
+            break;
+    }
+    m_editor->setExtraSelections(sels);
+    if (!first.isNull()) {
+        QTextCursor cur = first;
+        cur.clearSelection();
+        m_editor->setTextCursor(cur);
+        m_editor->ensureCursorVisible();
+    } else if (preferredPos >= 0 && preferredPos < m_editor->document()->characterCount()) {
+        QTextCursor cur(m_editor->document());
+        cur.setPosition(preferredPos);
+        m_editor->setTextCursor(cur);
+        m_editor->ensureCursorVisible();
+    }
 }

@@ -6,12 +6,20 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QSet>
+#include <QStyledItemDelegate>
 #include <QTextDocument>
 #include <QTextEdit>
+#include <QTreeWidget>
 #include <QWidget>
+
+class QDragEnterEvent;
+class QDragMoveEvent;
+class QDropEvent;
+class QPainter;
 
 class QGridLayout;
 class QContextMenuEvent;
+class QMimeData;
 
 // 自绘标题栏：拖动移动窗口、双击最大化、最小化/最大化/关闭按钮
 class TitleBar : public QWidget {
@@ -86,6 +94,40 @@ private:
     QPushButton *m_today = nullptr;
     QWidget *m_gridHost = nullptr;
     QGridLayout *m_grid = nullptr;
+};
+
+// 支持左键自由拖拽移动目录/文件（含多选）的树控件
+class NodeTreeWidget : public QTreeWidget {
+    Q_OBJECT
+public:
+    explicit NodeTreeWidget(QWidget *parent = nullptr);
+    void setDragPrefix(const QString &prefix) { m_dragPrefix = prefix; }
+    static QStringList parseDraggedIds(const QMimeData *mime, const QString &prefix);
+signals:
+    void nodesDropped(const QStringList &nodeIds, const QString &targetId);
+protected:
+    void startDrag(Qt::DropActions supportedActions) override;
+    void dragEnterEvent(QDragEnterEvent *e) override;
+    void dragMoveEvent(QDragMoveEvent *e) override;
+    void dragLeaveEvent(QDragLeaveEvent *e) override;
+    void dropEvent(QDropEvent *e) override;
+    void paintEvent(QPaintEvent *e) override;
+private:
+    QString m_dragPrefix = QStringLiteral("d");
+    QTreeWidgetItem *m_dropTarget = nullptr;
+};
+
+// 检索关键字高亮绘制：命中词条以暖色底纹 + 醒目文字标出
+class KeywordHighlightDelegate : public QStyledItemDelegate {
+    Q_OBJECT
+public:
+    explicit KeywordHighlightDelegate(QObject *parent = nullptr);
+    void setKeyword(const QString &kw) { m_keyword = kw; }
+    QString keyword() const { return m_keyword; }
+    void paint(QPainter *painter, const QStyleOptionViewItem &option,
+               const QModelIndex &index) const override;
+private:
+    QString m_keyword;
 };
 
 QPushButton *makeButton(const QString &text, const QString &objectName,

@@ -11,7 +11,9 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QPushButton>
+#include <QSplitter>
 #include <QMenu>
+#include <QMimeData>
 #include <QAction>
 #include <QStackedWidget>
 #include <QLayout>
@@ -29,6 +31,7 @@
 #include <QTextDocument>
 #include <QTextCursor>
 #include <QTextFrameFormat>
+#include <functional>
 #include <cstdio>
 
 #define private public
@@ -203,8 +206,8 @@ int main(int argc, char **argv)
         shot(&ad, shotDir + "/00c_login.png");
         CHECK(ad.height() <= 540, "登录/注册窗口高度紧凑（<=540px）");
         CHECK(ad.findChild<QWidget *>("authBar") != nullptr, "登录窗口使用紧凑自定义标题栏");
-        CHECK(ad.windowTitle().contains(QStringLiteral("v2.6")) && ad.windowTitle().contains(QStringLiteral("记事本")),
-              "登录窗口标题显示版本号 v2.6");
+        CHECK(ad.windowTitle().contains(QStringLiteral("v2.7")) && ad.windowTitle().contains(QStringLiteral("记事本")),
+              "登录窗口标题显示版本号 v2.7");
         ad.close();
     }
 
@@ -223,12 +226,12 @@ int main(int argc, char **argv)
     win->resize(1320, 840);
     win->show();
     pump(300);
-    CHECK(win->windowTitle().contains(QStringLiteral("v2.6")),
-          "登录后主窗口标题显示版本号 v2.6");
+    CHECK(win->windowTitle().contains(QStringLiteral("v2.7")),
+          "登录后主窗口标题显示版本号 v2.7");
     {
         bool homeHasVersion = false;
         for (QLabel *l : win->findChildren<QLabel *>())
-            if (l->text().contains(QStringLiteral("v2.6")) && l->text().contains(QStringLiteral("更新日期")))
+            if (l->text().contains(QStringLiteral("v2.7")) && l->text().contains(QStringLiteral("更新日期")))
                 homeHasVersion = true;
         CHECK(homeHasVersion, "登录后首页显示版本号与更新日期");
     }
@@ -465,6 +468,141 @@ int main(int argc, char **argv)
     shot(win, shotDir + "/08_search.png");
     fprintf(stderr, "search results=%d\n", win->m_searchResults->count());
     CHECK(win->m_searchResults->count() > 0, "搜索 C++ 有结果");
+
+    // ---------- 移除左侧搜索模块 + 检索高亮
+    {
+        bool hasSearchNav = false;
+        for (QPushButton *b : win->m_navButtons)
+            if (b->property("module").toString() == QLatin1String("search"))
+                hasSearchNav = true;
+        CHECK(!hasSearchNav && win->m_navButtons.size() == 4, "最左侧导航已移除搜索模块");
+        CHECK(win->m_searchResultDelegate && win->m_searchResultDelegate->keyword() == QStringLiteral("C++"),
+              "搜索结果列表按关键词高亮");
+        QListWidgetItem *hit = nullptr;
+        for (int i = 0; i < win->m_searchResults->count(); ++i) {
+            QListWidgetItem *it = win->m_searchResults->item(i);
+            if (it->text().contains(QStringLiteral("…"))) { hit = it; break; }
+        }
+        if (!hit) hit = win->m_searchResults->item(0);
+        if (hit) {
+            QTest::mouseClick(win->m_searchResults->viewport(), Qt::LeftButton, Qt::NoModifier,
+                              win->m_searchResults->visualItemRect(hit).center());
+            pump(100);
+            const QString kw = QStringLiteral("C++");
+            const bool diaryHit = (hit->data(Qt::UserRole).toString() == QLatin1String("diary"));
+            CHECK(win->m_editor->extraSelections().size() > 0, "点击搜索结果后正文高亮命中内容");
+            CHECK((diaryHit ? win->m_diaryTreeDelegate : win->m_docTreeDelegate)->keyword() == kw,
+                  "跳转后目录树保持命中高亮");
+        }
+        // 侧栏筛选高亮：取某个文档标题中的关键字作为筛选词
+        win->goModule("doc");
+        QString docKw;
+        for (TreeNode *n : win->m_doc->allDescendants(win->m_doc->root)) {
+            if (n->kind == QLatin1String("doc") && n->name.size() >= 2) {
+                docKw = n->name.mid(0, 2);
+                break;
+            }
+        }
+        win->m_docFilter->setText(docKw);
+        pump(80);
+        int boldHits = 0;
+        for (int i = 0; i < win->m_docTree->topLevelItemCount(); ++i) {
+            std::function<int(QTreeWidgetItem *)> walk = [&](QTreeWidgetItem *it) -> int {
+                int n = it->font(0).bold() ? 1 : 0;
+                for (int j = 0; j < it->childCount(); ++j) n += walk(it->child(j));
+                return n;
+            };
+            boldHits += walk(win->m_docTree->topLevelItem(i));
+        }
+        CHECK(boldHits > 0 && win->m_docTreeDelegate->keyword() == docKw,
+              "侧栏按标题/内容筛选时命中文件高亮显示");
+        win->m_docFilter->clear();
+        pump(60);
+    }
+
+    // ---------- 侧栏收缩与拖拽宽度 / 拖拽移动 / 右键目录迁移
+    {
+        win->goModule("doc");
+        win->toggleSidebarCollapsed(true);
+        pump(80);
+        CHECK(!win->m_docSidebar->isVisible() && win->m_sideExpandBtn->isVisible(),
+              "左侧目录栏可一键收起并显示展开按钮");
+        win->toggleSidebarCollapsed(false);
+        pump(80);
+        CHECK(win->m_docSidebar->isVisible() && !win->m_sideExpandBtn->isVisible(),
+              "左侧目录栏可恢复展开");
+        QList<int> sizes = win->m_sideSplitter->sizes();
+        int sideIdx = -1, rightIdx = -1;
+        for (int i = 0; i < win->m_sideSplitter->count(); ++i) {
+            QWidget *wd = win->m_sideSplitter->widget(i);
+            if (wd == win->m_docSidebar) sideIdx = i;
+            else if (wd != win->m_diarySidebar) rightIdx = i;
+        }
+        if (sideIdx >= 0 && rightIdx >= 0 && sizes.size() > qMax(sideIdx, rightIdx)) {
+            win->m_splitterDragging = true;
+            sizes[sideIdx] = 340;
+            sizes[rightIdx] = qMax(300, win->m_sideSplitter->width() - 340);
+            win->m_sideSplitter->setSizes(sizes);
+            win->onSidebarSplitterMoved(0, 0);
+            win->m_splitterDragging = false;
+            pump(80);
+        }
+        CHECK(win->m_sidebarUserResized && win->m_sidebarWidth >= 320,
+              "目录栏支持左右拖拽调整宽度并持久化");
+
+        // 左键拖拽 MIME 解析 + 目录迁移
+        QMimeData dragMime;
+        dragMime.setData(QLatin1String("application/x-myedairy-nodes"), "c|abc,def");
+        CHECK(NodeTreeWidget::parseDraggedIds(&dragMime, QStringLiteral("c")) == QStringList() << "abc" << "def",
+              "树控件拖拽数据支持多节点");
+        TreeNode *folder = nullptr;
+        TreeNode *docNode = nullptr;
+        const QVector<TreeNode *> all = win->m_doc->allDescendants(win->m_doc->root);
+        for (TreeNode *d : all) {
+            if (d->kind != QLatin1String("doc")) continue;
+            for (TreeNode *f : all) {
+                if (f->kind != QLatin1String("folder")) continue;
+                if (d->parent != f->id && !win->m_doc->isDescendant(f->id, d->id)) {
+                    docNode = d;
+                    folder = f;
+                    break;
+                }
+            }
+            if (docNode && folder) break;
+        }
+        if (folder && docNode) {
+            const QString oldParent = docNode->parent;
+            win->handleTreeDrop(false, QStringList() << docNode->id, folder->id);
+            pump(60);
+            CHECK(win->m_doc->get(docNode->id)->parent == folder->id && oldParent != folder->id,
+                  "左键拖拽可将文件移动到任意目录");
+            auto findItemLocal = [](QTreeWidget *tw, const QString &id) -> QTreeWidgetItem * {
+                for (int i = 0; i < tw->topLevelItemCount(); ++i) {
+                    std::function<QTreeWidgetItem *(QTreeWidgetItem *)> walk =
+                        [&](QTreeWidgetItem *it) -> QTreeWidgetItem * {
+                        if (it->data(0, Qt::UserRole).toString() == id) return it;
+                        for (int j = 0; j < it->childCount(); ++j)
+                            if (auto *r = walk(it->child(j))) return r;
+                        return nullptr;
+                    };
+                    if (auto *r = walk(tw->topLevelItem(i))) return r;
+                }
+                return nullptr;
+            };
+            if (QTreeWidgetItem *it = findItemLocal(win->m_docTree, docNode->id)) {
+                QMenu *m = win->buildTreeMenu(false, win->m_docTree->visualItemRect(it).center());
+                bool hasMigrate = false;
+                for (QAction *a : m->actions())
+                    if (a->text().contains(QStringLiteral("选择目录迁移"))) hasMigrate = true;
+                delete m;
+                CHECK(hasMigrate, "右键菜单支持选择目录迁移");
+            }
+        }
+        // 恢复响应式默认宽度，保证后续分辨率断言不受影响
+        win->m_sidebarUserResized = false;
+        win->m_layoutTier = -1;
+        win->applyResponsiveLayout();
+    }
 
     // ---------- 设置页
     win->goModule("settings");

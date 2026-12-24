@@ -7,8 +7,11 @@
 #include <QClipboard>
 #include <QContextMenuEvent>
 #include <QDir>
+#include <QDrag>
 #include <QDragEnterEvent>
+#include <QDragMoveEvent>
 #include <QDropEvent>
+#include <QFontMetrics>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGridLayout>
@@ -20,6 +23,9 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QMouseEvent>
+#include <QPaintEvent>
+#include <QPainter>
+#include <QPen>
 #include <QStandardPaths>
 #include <QStyle>
 #include <QTextImageFormat>
@@ -475,4 +481,190 @@ void CalendarPanel::rebuild()
         m_grid->addWidget(b, 1 + i / 7, i % 7);
     }
     m_grid->setRowStretch(7, 1);
+}
+
+// ============================================================ 可拖拽树控件
+
+static const char *kNodeDragMime = "application/x-myedairy-nodes";
+
+NodeTreeWidget::NodeTreeWidget(QWidget *parent)
+    : QTreeWidget(parent)
+{
+    setDragEnabled(true);
+    setAcceptDrops(true);
+    setDragDropMode(QAbstractItemView::DragDrop);
+    setDefaultDropAction(Qt::MoveAction);
+    setDragDropOverwriteMode(false);
+    setDropIndicatorShown(true);
+    setSelectionMode(QAbstractItemView::ExtendedSelection);
+    setUniformRowHeights(true);
+    setAnimated(false);
+    setHeaderHidden(true);
+}
+
+QStringList NodeTreeWidget::parseDraggedIds(const QMimeData *mime, const QString &prefix)
+{
+    QStringList ids;
+    if (!mime || !mime->hasFormat(QLatin1String(kNodeDragMime)))
+        return ids;
+    const QString raw = QString::fromUtf8(mime->data(QLatin1String(kNodeDragMime)));
+    const QString head = prefix + QLatin1Char('|');
+    if (!raw.startsWith(head))
+        return ids;
+    for (const QString &id : raw.mid(head.size()).split(QLatin1Char(','), Qt::SkipEmptyParts))
+        ids.append(id);
+    return ids;
+}
+
+void NodeTreeWidget::startDrag(Qt::DropActions)
+{
+    QStringList ids;
+    for (QTreeWidgetItem *it : selectedItems()) {
+        const QString id = it->data(0, Qt::UserRole).toString();
+        if (!id.isEmpty())
+            ids.append(id);
+    }
+    if (ids.isEmpty())
+        return;
+    auto *mime = new QMimeData;
+    mime->setData(QLatin1String(kNodeDragMime),
+                  (m_dragPrefix + QLatin1Char('|') + ids.join(QLatin1Char(','))).toUtf8());
+    mime->setText(ids.join(QLatin1Char(',')));
+    QDrag drag(viewport());
+    drag.setMimeData(mime);
+    drag.exec(Qt::MoveAction);
+}
+
+void NodeTreeWidget::dragEnterEvent(QDragEnterEvent *e)
+{
+    if (NodeTreeWidget::parseDraggedIds(e->mimeData(), m_dragPrefix).isEmpty()) {
+        e->ignore();
+        return;
+    }
+    e->setDropAction(Qt::MoveAction);
+    e->accept();
+}
+
+void NodeTreeWidget::dragMoveEvent(QDragMoveEvent *e)
+{
+    if (NodeTreeWidget::parseDraggedIds(e->mimeData(), m_dragPrefix).isEmpty()) {
+        m_dropTarget = nullptr;
+        e->ignore();
+        return;
+    }
+    m_dropTarget = itemAt(e->pos());
+    viewport()->update();
+    e->setDropAction(Qt::MoveAction);
+    // 交由 Qt 绘制行间/行内放置指示线
+    QTreeWidget::dragMoveEvent(e);
+    e->setDropAction(Qt::MoveAction);
+    e->accept();
+}
+
+void NodeTreeWidget::dragLeaveEvent(QDragLeaveEvent *e)
+{
+    m_dropTarget = nullptr;
+    viewport()->update();
+    QTreeWidget::dragLeaveEvent(e);
+}
+
+void NodeTreeWidget::dropEvent(QDropEvent *e)
+{
+    const QStringList ids = parseDraggedIds(e->mimeData(), m_dragPrefix);
+    m_dropTarget = nullptr;
+    viewport()->update();
+    if (ids.isEmpty()) {
+        e->ignore();
+        return;
+    }
+    QTreeWidgetItem *target = itemAt(e->pos());
+    const QString targetId = target ? target->data(0, Qt::UserRole).toString() : QString();
+    e->setDropAction(Qt::MoveAction);
+    e->accept();
+    emit nodesDropped(ids, targetId);
+}
+
+void NodeTreeWidget::paintEvent(QPaintEvent *e)
+{
+    QTreeWidget::paintEvent(e);
+    if (!m_dropTarget)
+        return;
+    const QRect r = visualItemRect(m_dropTarget);
+    if (r.isEmpty())
+        return;
+    QPainter p(viewport());
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.fillRect(r.adjusted(1, 1, -1, -1), QColor(66, 133, 244, 42));
+    QPen pen(QColor(46, 110, 220, 180), 1, Qt::DashLine);
+    p.setPen(pen);
+    p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 4, 4);
+}
+
+// ============================================================ 关键字高亮委托
+
+KeywordHighlightDelegate::KeywordHighlightDelegate(QObject *parent)
+    : QStyledItemDelegate(parent)
+{
+}
+
+void KeywordHighlightDelegate::paint(QPainter *p, const QStyleOptionViewItem &option,
+                                     const QModelIndex &index) const
+{
+    const QString kw = m_keyword.trimmed();
+    const QString text = index.data(Qt::DisplayRole).toString();
+    if (kw.isEmpty() || text.isEmpty() || !text.contains(kw, Qt::CaseInsensitive)) {
+        QStyledItemDelegate::paint(p, option, index);
+        return;
+    }
+    QStyleOptionViewItem opt(option);
+    opt.text = QString();
+    QStyledItemDelegate::paint(p, opt, index);   // 只绘底纹/选中态/图标
+
+    const QRect textRect = QApplication::style()->subElementRect(QStyle::SE_ItemViewItemText, &opt);
+    if (textRect.isEmpty())
+        return;
+    p->save();
+    p->setClipRect(textRect);
+    const QFontMetrics fm(opt.fontMetrics);
+    const int lineH = qMax(1, fm.height());
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    const int top = textRect.top() + (textRect.height() - lines.size() * lineH) / 2;
+    const bool selected = (opt.state & QStyle::State_Selected) != 0;
+    const QColor baseFg = selected ? opt.palette.color(QPalette::HighlightedText)
+                                   : opt.palette.color(QPalette::Text);
+    const QColor markBg(255, 214, 102, 175);
+    const QColor markFg(116, 45, 0);
+    const int kwLen = kw.size();
+    for (int li = 0; li < lines.size() && top + li * lineH < textRect.bottom(); ++li) {
+        const QString line = fm.elidedText(lines.at(li), opt.textElideMode, textRect.width());
+        const int y = top + li * lineH + fm.ascent();
+        QVector<QPair<int, int>> hits;
+        int from = 0;
+        while (from < line.size()) {
+            const int pos = line.indexOf(kw, from, Qt::CaseInsensitive);
+            if (pos < 0)
+                break;
+            hits.append(qMakePair(pos, qMin(kwLen, line.size() - pos)));
+            from = pos + qMax(1, kwLen);
+        }
+        int x = textRect.left();
+        int cur = 0;
+        auto drawRun = [&](const QString &run, bool hit) {
+            if (run.isEmpty())
+                return;
+            const int rw = fm.horizontalAdvance(run);
+            if (hit)
+                p->fillRect(QRect(x - 1, y - fm.ascent() + 1, rw + 2, lineH - 2), markBg);
+            p->setPen(hit ? markFg : baseFg);
+            p->drawText(x, y, run);
+            x += rw;
+        };
+        for (const auto &h : hits) {
+            drawRun(line.mid(cur, h.first - cur), false);
+            drawRun(line.mid(h.first, h.second), true);
+            cur = h.first + h.second;
+        }
+        drawRun(line.mid(cur), false);
+    }
+    p->restore();
 }

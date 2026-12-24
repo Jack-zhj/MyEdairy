@@ -358,8 +358,8 @@ bool TreeStore::move(const QString &nodeId, const QString &newParentId)
     if (!nodes.contains(np))
         return false;
     TreeNode *p = get(np);
-    if (!p || p->kind != "folder")
-        return false;
+    if (!p)
+        return false;   // 任意节点（目录或文件）均可作为子层宿主
     if (np == nodeId || isDescendant(np, nodeId))
         return false;
     if (parentOf(n) == np)

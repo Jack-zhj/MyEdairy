@@ -110,8 +110,18 @@ QPushButton#navItem{border:none;background:transparent;color:$navFg;font-size:11
 QPushButton#navItem:hover{background:rgba(255,255,255,0.14);color:$titleFg;}
 QPushButton#navItem:checked{background:rgba(255,255,255,0.24);color:$titleFg;font-weight:600;}
 
-/* 左侧面板 */
+/* 左侧面板与可拖拽分隔条 */
 #sidebar{background:$soft;border-right:1px solid $line2;}
+QSplitter#sideSplitter{background:transparent;}
+QSplitter#sideSplitter::handle{background:$lineSoft;width:5px;margin:10px 0;border-radius:2px;}
+QSplitter#sideSplitter::handle:hover{background:$focus;}
+QPushButton#sideToggle{border:1px solid transparent;background:transparent;color:$link;font-size:14px;
+    min-width:22px;max-width:22px;min-height:20px;max-height:20px;border-radius:4px;padding:0;}
+QPushButton#sideToggle:hover{background:$hover;border-color:$focus;}
+QTreeWidget#dirPickerTree{background:$panel;border:1px solid $line2;border-radius:6px;color:$text;padding:4px;}
+QTreeWidget#dirPickerTree::item{padding:4px 2px;border-radius:4px;}
+QTreeWidget#dirPickerTree::item:selected{background:$accent;color:$on;}
+QTreeWidget#dirPickerTree::item:disabled{color:$disabled;}
 #calLabel{font-size:12px;font-weight:600;color:$strong;}
 QPushButton#nav{border:1px solid $line;background:$panel;color:$link;font-size:12px;padding:0px;
     border-radius:5px;min-width:22px;max-width:22px;min-height:20px;max-height:20px;}

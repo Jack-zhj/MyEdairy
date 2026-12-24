@@ -1,14 +1,14 @@
 #ifndef NOTEPAD_VERSION_H
 #define NOTEPAD_VERSION_H
 
-// 版本沿用 Python 原版 v2.2 的迭代序列：v2.6 为 C++ 原生版当前版本。
+// 版本沿用 Python 原版 v2.2 的迭代序列：v2.7 为 C++ 原生版当前版本。
 // 每次迭代只需修改此处，安装脚本 installer.nsi / res/app.rc 同步对应数值。
 #include <QString>
 
 namespace AppVersion {
 
-static const char *kVersion = "v2.6";
-static const char *kUpdateDate = "2026-12-24";
+static const char *kVersion = "v2.7";
+static const char *kUpdateDate = "2026-12-25";
 
 inline QString title()
 {

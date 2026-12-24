@@ -25,6 +25,7 @@
 #include <QFont>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QInputDialog>
 #include <QJsonDocument>
 #include <QLabel>
@@ -34,6 +35,7 @@
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSet>
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextCharFormat>
@@ -103,6 +105,9 @@ void MainWindow::rebuildTree(bool diary)
     QLineEdit *filterEdit = diary ? m_diaryFilter : m_docFilter;
     const QString filter = filterEdit ? filterEdit->text().trimmed() : QString();
     const QString selectedId = diary ? m_currentDiaryId : m_currentDocId;
+    KeywordHighlightDelegate *delegate = diary ? m_diaryTreeDelegate : m_docTreeDelegate;
+    if (delegate)
+        delegate->setKeyword(filter);
 
     tw->blockSignals(true);
     tw->clear();
@@ -113,6 +118,8 @@ void MainWindow::rebuildTree(bool diary)
         const QVector<TreeNode *> kids = store->children(pid);
         for (TreeNode *n : kids) {
             auto *item = new QTreeWidgetItem();
+            item->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled | Qt::ItemIsDragEnabled
+                           | Qt::ItemIsDropEnabled);
             QString prefix;
             if (n->kind == QLatin1String("folder")) prefix = QStringLiteral("📁 ");
             else if (n->kind == QLatin1String("diary")) prefix = QStringLiteral("📅 ");
@@ -120,6 +127,7 @@ void MainWindow::rebuildTree(bool diary)
             item->setText(0, prefix + n->name);
             item->setData(0, Qt::UserRole, n->id);
             item->setData(0, Qt::UserRole + 1, n->kind);
+            item->setData(0, Qt::UserRole + 3, n->name);
             item->setToolTip(0, n->name);
             // 日记/文档节点下也可以挂子层：有子节点时显示原生展开三角
             item->setChildIndicatorPolicy(QTreeWidgetItem::DontShowIndicatorWhenChildless);
@@ -130,10 +138,11 @@ void MainWindow::rebuildTree(bool diary)
 
             bool selfMatch = filter.isEmpty() || n->name.contains(filter, Qt::CaseInsensitive);
             if (!selfMatch) {
-                // 先判子节点匹配，避免对大文档正文做无谓的字符串拷贝
+                // 先判子节点匹配与长度缓存，避免对大文档正文做无谓的字符串拷贝
                 if (!kidsItems.isEmpty())
                     selfMatch = true;
-                else if (n->data.value("content").toString().contains(filter, Qt::CaseInsensitive))
+                else if (n->contentLen >= filter.size()
+                         && n->data.value("content").toString().contains(filter, Qt::CaseInsensitive))
                     selfMatch = true;
             }
             if (!forceShow && filter.isEmpty())
@@ -151,9 +160,47 @@ void MainWindow::rebuildTree(bool diary)
         tw->addTopLevelItem(it);
     tw->expandAll();
     tw->blockSignals(false);
+    highlightTreeKeyword(diary, filter);
     if (!selectedId.isEmpty())
         selectTreeNode(diary, selectedId);
     Q_UNUSED(selectedId);
+}
+
+void MainWindow::highlightTreeKeyword(bool diary, const QString &kw)
+{
+    QTreeWidget *tw = diary ? m_diaryTree : m_docTree;
+    KeywordHighlightDelegate *delegate = diary ? m_diaryTreeDelegate : m_docTreeDelegate;
+    if (!tw)
+        return;
+    const QString key = kw.trimmed();
+    if (delegate)
+        delegate->setKeyword(key);
+    std::function<void(QTreeWidgetItem *, bool)> walk = [&](QTreeWidgetItem *it, bool parentMatch) {
+        const QString name = it->data(0, Qt::UserRole + 3).toString();
+        const bool nameHit = !key.isEmpty() && name.contains(key, Qt::CaseInsensitive);
+        const bool hit = !key.isEmpty() && (nameHit || parentMatch);
+        if (!key.isEmpty()) {
+            QFont f = it->font(0);
+            f.setBold(hit);
+            it->setFont(0, f);
+            if (hit)
+                it->setBackground(0, nameHit ? QColor(255, 240, 198) : QColor(255, 230, 190));
+            else
+                it->setData(0, Qt::BackgroundRole, QVariant());
+        } else {
+            QFont f = it->font(0);
+            if (f.bold()) {
+                f.setBold(false);
+                it->setFont(0, f);
+            }
+            it->setData(0, Qt::BackgroundRole, QVariant());
+            it->setToolTip(0, it->data(0, Qt::UserRole + 3).toString());
+        }
+        for (int i = 0; i < it->childCount(); ++i)
+            walk(it->child(i), hit);
+    };
+    for (int i = 0; i < tw->topLevelItemCount(); ++i)
+        walk(tw->topLevelItem(i), false);
 }
 
 void MainWindow::selectTreeNode(bool diary, const QString &nodeId)
@@ -394,46 +441,199 @@ void MainWindow::deleteNode(bool diary, const QString &nodeId)
         m_vaultTimer->start();
 }
 
+void MainWindow::handleTreeDrop(bool diary, const QStringList &nodeIds, const QString &targetId)
+{
+    TreeStore *store = storeFor(diary);
+    if (!store || nodeIds.isEmpty())
+        return;
+    if (m_editingNode && !m_previewing)
+        flushSave();
+    const QString dest = targetId.isEmpty() ? store->root : targetId;
+    if (!store->get(dest))
+        return;
+    // 去重并剔除被同批拖动的祖先所包含的后代，避免次序影响移动
+    QSet<QString> moving;
+    for (const QString &id : nodeIds) {
+        if (store->get(id) && id != store->root)
+            moving.insert(id);
+    }
+    QStringList ordered;
+    for (const QString &id : nodeIds) {
+        if (!moving.contains(id))
+            continue;
+        bool covered = false;
+        for (const QString &other : moving) {
+            if (other != id && store->isDescendant(id, other)) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered)
+            ordered.append(id);
+    }
+    int moved = 0;
+    for (const QString &id : ordered) {
+        if (store->move(id, dest))
+            ++moved;
+    }
+    if (moved == 0) {
+        showTransientHint(QStringLiteral("不能移动到该位置（已在此层或构成循环）"));
+        return;
+    }
+    store->save();
+    rebuildTree(diary);
+    if (!ordered.isEmpty())
+        selectTreeNode(diary, ordered.last());
+    if (m_vaultTimer && !m_vaultTimer->isActive())
+        m_vaultTimer->start();
+    showTransientHint(QStringLiteral("已迁移 %1 项").arg(moved));
+}
+
+QString MainWindow::pickDirectoryDialog(bool diary, const QString &excludeId)
+{
+    TreeStore *store = storeFor(diary);
+    if (!store)
+        return QString();
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("选择目标目录"));
+    dlg.resize(420, 440);
+    auto *vl = new QVBoxLayout(&dlg);
+    vl->setContentsMargins(12, 12, 12, 10);
+    vl->setSpacing(8);
+    auto *hint = new QLabel(QStringLiteral("选择文件/目录要迁移到的位置（可拖放或直接点选）："), &dlg);
+    hint->setObjectName("hint");
+    vl->addWidget(hint);
+    auto *filter = new QLineEdit(&dlg);
+    filter->setObjectName("search");
+    filter->setPlaceholderText(QStringLiteral("筛选目录名称…"));
+    vl->addWidget(filter);
+    auto *tree = new QTreeWidget(&dlg);
+    tree->setObjectName("dirPickerTree");
+    tree->setHeaderHidden(true);
+    tree->setIndentation(16);
+    tree->setRootIsDecorated(true);
+    const QString kRootId = QStringLiteral("__ROOT__");
+    auto *rootItem = new QTreeWidgetItem(tree);
+    rootItem->setText(0, QStringLiteral("📁 ") + store->get(store->root)->name + QStringLiteral("（根目录）"));
+    rootItem->setData(0, Qt::UserRole, kRootId);
+    QTreeWidgetItem *defaultItem = rootItem;
+    std::function<QTreeWidgetItem *(QTreeWidgetItem *, const QString &)> build =
+        [&](QTreeWidgetItem *parentItem, const QString &pid) -> QTreeWidgetItem * {
+        QTreeWidgetItem *found = nullptr;
+        for (TreeNode *n : store->children(pid)) {
+            auto *it = new QTreeWidgetItem(parentItem);
+            it->setData(0, Qt::UserRole, n->id);
+            it->setText(0, (n->kind == QLatin1String("folder") ? QStringLiteral("📁 ")
+                                                               : QStringLiteral("📄 ")) + n->name);
+            it->setToolTip(0, store->pathOf(n->id).join(QStringLiteral(" / ")));
+            const bool invalid = !excludeId.isEmpty()
+                                 && (n->id == excludeId || store->isDescendant(n->id, excludeId));
+            if (invalid)
+                it->setFlags(it->flags() & ~Qt::ItemIsEnabled & ~Qt::ItemIsSelectable);
+            build(it, n->id);
+            if (!defaultItem && !invalid && n->kind == QLatin1String("folder"))
+                defaultItem = it;
+        }
+        return found;
+    };
+    build(rootItem, store->root);
+    tree->expandAll();
+    // 默认选中当前要迁移项所在的父目录
+    if (!excludeId.isEmpty()) {
+        TreeNode *src = store->get(excludeId);
+        if (src && !src->parent.isEmpty() && src->parent != store->root) {
+            for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+                std::function<QTreeWidgetItem *(QTreeWidgetItem *)> walk =
+                    [&](QTreeWidgetItem *it) -> QTreeWidgetItem * {
+                    if (it->data(0, Qt::UserRole).toString() == src->parent)
+                        return it;
+                    for (int j = 0; j < it->childCount(); ++j) {
+                        if (auto *r = walk(it->child(j)))
+                            return r;
+                    }
+                    return nullptr;
+                };
+                if (auto *f = walk(tree->topLevelItem(i))) {
+                    defaultItem = f;
+                    break;
+                }
+            }
+        }
+    }
+    tree->setCurrentItem(defaultItem);
+    tree->scrollToItem(defaultItem);
+    vl->addWidget(tree, 1);
+    auto *btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, Qt::Horizontal, &dlg);
+    connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    vl->addWidget(btns);
+    connect(filter, &QLineEdit::textChanged, &dlg, [tree](const QString &kw) {
+        const QString key = kw.trimmed();
+        std::function<void(QTreeWidgetItem *, bool)> apply = [&](QTreeWidgetItem *it, bool parentMatch) {
+            const bool self = key.isEmpty() || it->text(0).contains(key, Qt::CaseInsensitive);
+            const bool keep = key.isEmpty() || self || parentMatch;
+            int visibleKids = 0;
+            for (int i = 0; i < it->childCount(); ++i) {
+                apply(it->child(i), keep && self);
+                if (!it->child(i)->isHidden())
+                    ++visibleKids;
+            }
+            it->setHidden(!keep && visibleKids == 0);
+            if (!key.isEmpty() && (self || visibleKids))
+                it->setExpanded(true);
+        };
+        for (int i = 0; i < tree->topLevelItemCount(); ++i)
+            apply(tree->topLevelItem(i), false);
+    });
+    if (dlg.exec() != QDialog::Accepted)
+        return QString();
+    QTreeWidgetItem *sel = tree->currentItem();
+    if (!sel || !(sel->flags() & Qt::ItemIsEnabled))
+        return QString();
+    const QString id = sel->data(0, Qt::UserRole).toString();
+    return id == kRootId ? QStringLiteral("") : id;
+}
+
 void MainWindow::moveNodeDialog(bool diary, const QString &nodeId)
 {
     TreeStore *store = storeFor(diary);
     TreeNode *n = store->get(nodeId);
     if (!n || n->id == store->root)
         return;
-    // 列出合法目标：根 + 所有文件夹（排除自身及子孙）
-    QVector<QPair<QString, QString>> targets;
-    targets.append(qMakePair(store->root, store->get(store->root)->name + QStringLiteral("（根目录）")));
-    QVector<TreeNode *> all = store->allDescendants(store->root);
-    std::sort(all.begin(), all.end(), [](TreeNode *a, TreeNode *b) {
-        return a->name.toLower() < b->name.toLower();
-    });
-    for (TreeNode *f : all) {
-        if (f->kind != QLatin1String("folder"))
-            continue;
-        if (f->id == nodeId || store->isDescendant(f->id, nodeId))
-            continue;
-        targets.append(qMakePair(f->id, store->pathOf(f->id).join(QStringLiteral(" / "))));
+    // 若树中多选了多个节点，一并迁移
+    QTreeWidget *tw = diary ? m_diaryTree : m_docTree;
+    QStringList ids;
+    if (tw && tw->selectedItems().size() > 1) {
+        for (QTreeWidgetItem *it : tw->selectedItems()) {
+            const QString id = it->data(0, Qt::UserRole).toString();
+            if (!id.isEmpty() && store->get(id) && id != store->root)
+                ids.append(id);
+        }
     }
-    QStringList names;
-    for (const auto &t : targets)
-        names.append(t.second);
-    bool ok = false;
-    QString chosen = QInputDialog::getItem(this, QStringLiteral("移动到…"), QStringLiteral("选择目标目录："),
-                                           names, 0, false, &ok);
-    if (!ok)
-        return;
-    int idx = names.indexOf(chosen);
-    if (idx < 0)
-        return;
-    QString targetId = targets.at(idx).first;
-    if (!store->move(nodeId, targetId)) {
-        message(QStringLiteral("提示"), QStringLiteral("不能移动到该目录（可能已在其中或构成循环）。"));
+    if (ids.isEmpty())
+        ids.append(nodeId);
+    const QString target = pickDirectoryDialog(diary, ids.size() == 1 ? ids.first() : QString());
+    if (target.isNull())
+        return;   // 用户取消
+    if (m_editingNode && !m_previewing)
+        flushSave();
+    int moved = 0;
+    for (const QString &id : ids) {
+        if (id == target || store->isDescendant(target, id))
+            continue;
+        if (store->move(id, target))
+            ++moved;
+    }
+    if (moved == 0) {
+        message(QStringLiteral("提示"), QStringLiteral("不能移动到该目录（已在其中或构成循环）。"));
         return;
     }
     store->save();
     rebuildTree(diary);
+    selectTreeNode(diary, ids.last());
     if (m_vaultTimer && !m_vaultTimer->isActive())
         m_vaultTimer->start();
+    showTransientHint(QStringLiteral("已迁移 %1 项").arg(moved));
 }
 
 void MainWindow::exportNodeDialog(bool diary, const QString &nodeId)
@@ -535,6 +735,12 @@ QMenu *MainWindow::buildTreeMenu(bool diary, const QPoint &pos)
     } else {
         const bool isFolder = (kind == QLatin1String("folder"));
         const bool hasChildren = item->childCount() > 0;
+        const int selCount = tw->selectedItems().size();
+        if (selCount > 1) {
+            menu->addAction(QStringLiteral("迁移选中的 %1 项到目录…").arg(selCount),
+                            [this, diary, id]() { moveNodeDialog(diary, id); });
+            menu->addSeparator();
+        }
         // 任意节点（日记、文档、文件夹）都可以新建子层与子条目
         menu->addAction(isFolder ? QStringLiteral("在此层新建%1").arg(diary ? QStringLiteral("日记") : QStringLiteral("文档"))
                                 : QStringLiteral("在此项下新建%1").arg(diary ? QStringLiteral("日记") : QStringLiteral("文档")),
@@ -573,7 +779,7 @@ QMenu *MainWindow::buildTreeMenu(bool diary, const QPoint &pos)
         }
         menu->addSeparator();
         menu->addAction(QStringLiteral("重命名"), [this, diary, id]() { renameNode(diary, id); });
-        menu->addAction(QStringLiteral("移动到…"), [this, diary, id]() { moveNodeDialog(diary, id); });
+        menu->addAction(QStringLiteral("选择目录迁移…"), [this, diary, id]() { moveNodeDialog(diary, id); });
         menu->addSeparator();
         menu->addAction(QStringLiteral("删除"), [this, diary, id]() { deleteNode(diary, id); });
     }
@@ -596,6 +802,9 @@ QWidget *MainWindow::buildFormatBar(QWidget *parent)
 {
     auto *bar = new QWidget(parent);
     bar->setObjectName("fmtBar");
+    bar->setMinimumWidth(0);
+    // 不把格式栏按钮总宽度强加给窗口最小宽度，便于窄屏下侧栏保持自适应宽度
+    bar->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     auto *l = new QHBoxLayout(bar);
     l->setContentsMargins(6, 3, 6, 3);
     l->setSpacing(2);
@@ -752,6 +961,7 @@ void MainWindow::clearEditor()
     m_loading = true;
     m_editingNode = false;
     m_dirty = false;
+    clearEditorHighlight();
     cancelFormatBrush();
     m_editNodeId.clear();
     m_previewing = false;
@@ -783,6 +993,7 @@ void MainWindow::openNode(bool diary, TreeNode *node)
 
     m_loading = true;
     m_dirty = false;
+    clearEditorHighlight();
     cancelFormatBrush();
     m_previewing = false;
     m_editNodeId = node->id;

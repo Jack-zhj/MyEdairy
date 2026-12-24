@@ -42,6 +42,7 @@
 #include <QScreen>
 #include <QShortcut>
 #include <QSizeGrip>
+#include <QSplitter>
 #include <QStackedWidget>
 #include <QSystemTrayIcon>
 #include <QTimer>
@@ -500,7 +501,6 @@ void MainWindow::buildUi()
         {"🏠", "首页", "home"},
         {"📔", "日记", "diary"},
         {"📄", "文档", "doc"},
-        {"🔍", "搜索", "search"},
         {"⚙", "设置", "settings"},
     };
     for (const NavDef &n : navs) {
@@ -658,6 +658,8 @@ void MainWindow::buildMenuBar(QVBoxLayout *rootLay)
             [this]() { expandActiveTree(true); });
     connect(addAct(view, QStringLiteral("折叠全部")), &QAction::triggered, this,
             [this]() { expandActiveTree(false); });
+    connect(addAct(view, QStringLiteral("收起 / 展开左侧目录栏"), QKeySequence("Ctrl+Shift+L")), &QAction::triggered,
+            this, [this]() { toggleSidebarCollapsed(!m_sidebarCollapsed); });
     addSep(view);
     connect(addAct(view, QStringLiteral("专注全屏"), QKeySequence("F11")), &QAction::triggered, this,
             &MainWindow::toggleFocusFullscreen);
@@ -826,7 +828,8 @@ QWidget *MainWindow::buildDiarySidebar()
 {
     auto *side = new QWidget(this);
     side->setObjectName("sidebar");
-    side->setFixedWidth(m_sidebarWidth);
+    side->setMinimumWidth(180);
+    side->setMaximumWidth(720);
     auto *v = new QVBoxLayout(side);
     v->setContentsMargins(10, 10, 10, 8);
     v->setSpacing(6);
@@ -855,25 +858,34 @@ QWidget *MainWindow::buildDiarySidebar()
         }
         createChildNode(true, parentId, QStringLiteral("folder"));
     });
+    m_sideToggleBtn = makeButton(QStringLiteral("«"), "sideToggle",
+                                 QStringLiteral("收起左侧目录栏（可再次展开）"), side);
+    connect(m_sideToggleBtn, &QPushButton::clicked, this, [this]() { toggleSidebarCollapsed(true); });
     head->addWidget(nd);
     head->addWidget(nf);
+    head->addWidget(m_sideToggleBtn);
     v->addLayout(head);
 
     m_diaryFilter = new QLineEdit(side);
     m_diaryFilter->setObjectName("search");
     m_diaryFilter->setPlaceholderText(QStringLiteral("筛选日记（标题 / 内容）"));
-    connect(m_diaryFilter, &QLineEdit::textChanged, this, [this]() { rebuildTree(true); });
+    connect(m_diaryFilter, &QLineEdit::textChanged, this, [this]() {
+        rebuildTree(true);
+        highlightEditorKeyword(m_diaryFilter->text().trimmed());
+    });
     v->addWidget(m_diaryFilter);
 
-    m_diaryTree = new QTreeWidget(side);
+    m_diaryTree = new NodeTreeWidget(side);
     m_diaryTree->setObjectName("diaryTree");
-    m_diaryTree->setHeaderHidden(true);
+    m_diaryTree->setDragPrefix(QStringLiteral("d"));
     m_diaryTree->setIndentation(14);
-    m_diaryTree->setAnimated(false);
-    m_diaryTree->setUniformRowHeights(true);
+    m_diaryTreeDelegate = new KeywordHighlightDelegate(m_diaryTree);
+    m_diaryTree->setItemDelegate(m_diaryTreeDelegate);
     m_diaryTree->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_diaryTree, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem *it, int) { onTreeClicked(true, it); });
     connect(m_diaryTree, &QTreeWidget::customContextMenuRequested, this, [this](const QPoint &p) { showTreeMenu(true, p); });
+    connect(m_diaryTree, &NodeTreeWidget::nodesDropped, this,
+            [this](const QStringList &ids, const QString &targetId) { handleTreeDrop(true, ids, targetId); });
     v->addWidget(m_diaryTree, 1);
     return side;
 }
@@ -882,7 +894,8 @@ QWidget *MainWindow::buildDocSidebar()
 {
     auto *side = new QWidget(this);
     side->setObjectName("sidebar");
-    side->setFixedWidth(m_sidebarWidth);
+    side->setMinimumWidth(180);
+    side->setMaximumWidth(720);
     auto *v = new QVBoxLayout(side);
     v->setContentsMargins(10, 10, 10, 8);
     v->setSpacing(6);
@@ -905,25 +918,34 @@ QWidget *MainWindow::buildDocSidebar()
         }
         createChildNode(false, parentId, QStringLiteral("folder"));
     });
+    m_sideToggleBtn = makeButton(QStringLiteral("«"), "sideToggle",
+                                 QStringLiteral("收起左侧目录栏（可再次展开）"), side);
+    connect(m_sideToggleBtn, &QPushButton::clicked, this, [this]() { toggleSidebarCollapsed(true); });
     head->addWidget(nd);
     head->addWidget(nf);
+    head->addWidget(m_sideToggleBtn);
     v->addLayout(head);
 
     m_docFilter = new QLineEdit(side);
     m_docFilter->setObjectName("search");
     m_docFilter->setPlaceholderText(QStringLiteral("筛选文档（标题 / 内容）"));
-    connect(m_docFilter, &QLineEdit::textChanged, this, [this]() { rebuildTree(false); });
+    connect(m_docFilter, &QLineEdit::textChanged, this, [this]() {
+        rebuildTree(false);
+        highlightEditorKeyword(m_docFilter->text().trimmed());
+    });
     v->addWidget(m_docFilter);
 
-    m_docTree = new QTreeWidget(side);
+    m_docTree = new NodeTreeWidget(side);
     m_docTree->setObjectName("docTree");
-    m_docTree->setHeaderHidden(true);
+    m_docTree->setDragPrefix(QStringLiteral("c"));
     m_docTree->setIndentation(14);
-    m_docTree->setAnimated(false);
-    m_docTree->setUniformRowHeights(true);
+    m_docTreeDelegate = new KeywordHighlightDelegate(m_docTree);
+    m_docTree->setItemDelegate(m_docTreeDelegate);
     m_docTree->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_docTree, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem *it, int) { onTreeClicked(false, it); });
     connect(m_docTree, &QTreeWidget::customContextMenuRequested, this, [this](const QPoint &p) { showTreeMenu(false, p); });
+    connect(m_docTree, &NodeTreeWidget::nodesDropped, this,
+            [this](const QStringList &ids, const QString &targetId) { handleTreeDrop(false, ids, targetId); });
     v->addWidget(m_docTree, 1);
 
     auto *tip = new QLabel(QStringLiteral("支持导入 PDF / DOCX / XLSX / PPTX / RTF / ODT / EPUB / CSV / TXT / Markdown / HTML / 图片"), side);
@@ -942,11 +964,18 @@ QWidget *MainWindow::buildEditorWorkspace()
 
     m_diarySidebar = buildDiarySidebar();
     m_docSidebar = buildDocSidebar();
-    lay->addWidget(m_diarySidebar);
-    lay->addWidget(m_docSidebar);
     m_docSidebar->hide();
 
+    m_sideSplitter = new QSplitter(Qt::Horizontal, page);
+    m_sideSplitter->setObjectName("sideSplitter");
+    m_sideSplitter->setHandleWidth(5);
+    m_sideSplitter->setChildrenCollapsible(false);
+    m_sideSplitter->addWidget(m_diarySidebar);
+    m_sideSplitter->addWidget(m_docSidebar);
+    connect(m_sideSplitter, &QSplitter::splitterMoved, this, &MainWindow::onSidebarSplitterMoved);
+
     auto *right = new QWidget(page);
+    right->setMinimumWidth(0);
     auto *rv = new QVBoxLayout(right);
     rv->setContentsMargins(14, 2, 14, 6);
     rv->setSpacing(0);
@@ -967,6 +996,10 @@ QWidget *MainWindow::buildEditorWorkspace()
     m_dateWeek->setObjectName("dateWeek");
     m_saveState = new QLabel(header);
     m_saveState->setObjectName("saveState");
+    m_sideExpandBtn = makeButton(QStringLiteral("»"), "sideToggle",
+                                 QStringLiteral("展开左侧目录栏"), header);
+    m_sideExpandBtn->hide();
+    connect(m_sideExpandBtn, &QPushButton::clicked, this, [this]() { toggleSidebarCollapsed(false); });
     m_previewBtn = makeButton(QStringLiteral("预览"), "modeBtn", QStringLiteral("切换预览 / 编辑（Ctrl+Shift+P）"), header);
     m_previewBtn->setCheckable(true);
     connect(m_previewBtn, &QPushButton::clicked, this, [this]() { togglePreview(); });
@@ -978,6 +1011,7 @@ QWidget *MainWindow::buildEditorWorkspace()
     hl->addWidget(m_dateWeek);
     hl->addStretch(1);
     hl->addWidget(m_saveState);
+    hl->addWidget(m_sideExpandBtn);
     hl->addWidget(m_previewBtn);
     hl->addWidget(m_exportBtn);
     rv->addWidget(header);
@@ -1060,7 +1094,14 @@ QWidget *MainWindow::buildEditorWorkspace()
     fl->addWidget(grip, 0, Qt::AlignBottom | Qt::AlignRight);
     rv->addWidget(footer);
 
-    lay->addWidget(right, 1);
+    m_sideSplitter->addWidget(right);
+    // 仅真实鼠标拖动分隔条时记录用户自定义宽度，程序化布局不覆盖响应式逻辑
+    for (int i = 0; i < m_sideSplitter->count() - 1; ++i)
+        m_sideSplitter->handle(i)->installEventFilter(this);
+    m_sideSplitter->setStretchFactor(0, 0);
+    m_sideSplitter->setStretchFactor(1, 0);
+    m_sideSplitter->setStretchFactor(2, 1);
+    lay->addWidget(m_sideSplitter, 1);
     return page;
 }
 
@@ -1101,14 +1142,20 @@ QWidget *MainWindow::buildSearchPage()
 
     m_searchResults = new QListWidget(page);
     m_searchResults->setFocusPolicy(Qt::NoFocus);
+    m_searchResultDelegate = new KeywordHighlightDelegate(m_searchResults);
+    m_searchResults->setItemDelegate(m_searchResultDelegate);
     connect(m_searchResults, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
         QString kind = item->data(Qt::UserRole).toString();
         QString id = item->data(Qt::UserRole + 1).toString();
         if (kind.isEmpty() || id.isEmpty())
             return;
         bool diary = (kind == QLatin1String("diary"));
+        const int pos = item->data(Qt::UserRole + 2).toInt();
+        const QString kw = m_searchKw;
         goModule(diary ? QStringLiteral("diary") : QStringLiteral("doc"));
         openNodeById(diary, id);
+        highlightTreeKeyword(diary, kw);
+        highlightEditorKeyword(kw, pos);
     });
     v->addWidget(m_searchResults, 1);
     return page;
@@ -1263,6 +1310,12 @@ void MainWindow::loadUiConfig()
                 m_uiVersion = ver;
             }
             m_fontSize = qBound(11, fs, 20);
+            const int sw = o.value("sidebar_width").toInt(-1);
+            if (sw >= 180 && sw <= 720) {
+                m_sidebarWidth = sw;
+                m_sidebarUserResized = true;
+            }
+            m_sidebarCollapsed = o.value("sidebar_collapsed").toBool();
         }
     }
 }
@@ -1283,6 +1336,9 @@ void MainWindow::saveUiConfig()
     o.insert("theme", m_themeKey);
     o.insert("font_size", m_fontSize);
     o.insert("ui_version", 2);
+    o.insert("sidebar_width", m_sidebarWidth);
+    o.insert("sidebar_user_resized", m_sidebarUserResized);
+    o.insert("sidebar_collapsed", m_sidebarCollapsed);
     QSaveFile out(path);
     out.setDirectWriteFallback(true);
     if (out.open(QIODevice::WriteOnly)) {
@@ -1338,6 +1394,23 @@ void MainWindow::resizeEvent(QResizeEvent *event)
 
 bool MainWindow::eventFilter(QObject *obj, QEvent *ev)
 {
+    if (m_sideSplitter && obj->parent() == m_sideSplitter) {
+        if (ev->type() == QEvent::MouseButtonPress
+            && static_cast<QMouseEvent *>(ev)->button() == Qt::LeftButton) {
+            m_splitterDragging = true;
+        } else if (ev->type() == QEvent::MouseButtonRelease) {
+            m_splitterDragging = false;
+            QWidget *active = (m_module == QLatin1String("diary")) ? m_diarySidebar : m_docSidebar;
+            if (active && active->isVisible()) {
+                const int w = active->width();
+                if (w >= 180 && w <= 720 && qAbs(w - m_sidebarWidth) > 2) {
+                    m_sidebarWidth = w;
+                    m_sidebarUserResized = true;
+                    saveUiConfig();
+                }
+            }
+        }
+    }
     if (m_brushActive && m_editor) {
         // QTextEdit 的鼠标事件实际发往 viewport()，必须监听 viewport 才能收到释放事件
         if (obj == m_editor->viewport()) {
@@ -1369,14 +1442,78 @@ void MainWindow::applyResponsiveLayout()
     m_layoutTier = tier;
     static const int kSide[] = {238, 254, 272, 300};
     static const int kNav[] = {54, 58, 62, 68};
-    m_sidebarWidth = kSide[tier];
+    if (!m_sidebarUserResized)
+        m_sidebarWidth = kSide[tier];
     m_navWidth = kNav[tier];
     if (m_navBar)
         m_navBar->setFixedWidth(m_navWidth);
+    applySidebarWidth();
+}
+
+void MainWindow::applySidebarWidth()
+{
+    if (!m_sideSplitter || m_sidebarCollapsed || m_sideSplitter->width() <= 0)
+        return;
+    int activeIdx = -1;
+    for (int i = 0; i < m_sideSplitter->count(); ++i) {
+        QWidget *wd = m_sideSplitter->widget(i);
+        if ((wd == m_diarySidebar || wd == m_docSidebar) && wd->isVisible()) {
+            activeIdx = i;
+            break;
+        }
+    }
+    if (activeIdx < 0)
+        return;
+    const int total = m_sideSplitter->width();
+    const int handles = m_sideSplitter->handleWidth() * (m_sideSplitter->count() - 1);
+    const int w = qBound(180, m_sidebarWidth, qMax(180, total - handles - 240));
+    QList<int> sizes;
+    int rightIdx = -1;
+    for (int i = 0; i < m_sideSplitter->count(); ++i) {
+        QWidget *wd = m_sideSplitter->widget(i);
+        if (wd == m_diarySidebar || wd == m_docSidebar) {
+            sizes << (i == activeIdx ? w : 0);
+        } else {
+            rightIdx = i;
+            sizes << 0;
+        }
+    }
+    if (rightIdx >= 0)
+        sizes[rightIdx] = qMax(240, total - handles - w);
+    m_applyingSidebarWidth = true;
+    m_sideSplitter->setSizes(sizes);
+    m_applyingSidebarWidth = false;
+}
+
+void MainWindow::onSidebarSplitterMoved(int, int)
+{
+    if (!m_sideSplitter || m_sidebarCollapsed || m_applyingSidebarWidth || !m_splitterDragging)
+        return;
+    QWidget *active = (m_module == QLatin1String("diary")) ? m_diarySidebar : m_docSidebar;
+    if (!active || !active->isVisible())
+        return;
+    const int w = active->width();
+    if (w >= 180 && w <= 720 && qAbs(w - m_sidebarWidth) > 2) {
+        m_sidebarWidth = w;
+        m_sidebarUserResized = true;
+        saveUiConfig();
+    }
+}
+
+void MainWindow::toggleSidebarCollapsed(bool collapsed, bool persist)
+{
+    m_sidebarCollapsed = collapsed;
+    const bool inEditor = (m_module == QLatin1String("diary") || m_module == QLatin1String("doc"));
     if (m_diarySidebar)
-        m_diarySidebar->setFixedWidth(m_sidebarWidth);
+        m_diarySidebar->setVisible(!collapsed && inEditor && m_module == QLatin1String("diary"));
     if (m_docSidebar)
-        m_docSidebar->setFixedWidth(m_sidebarWidth);
+        m_docSidebar->setVisible(!collapsed && inEditor && m_module == QLatin1String("doc"));
+    if (m_sideExpandBtn)
+        m_sideExpandBtn->setVisible(collapsed && inEditor);
+    if (!collapsed)
+        applySidebarWidth();
+    if (persist)
+        saveUiConfig();
 }
 
 // ============================================================ 导航
@@ -1416,8 +1553,7 @@ void MainWindow::goModule(const QString &module)
         refreshHomeDate();
     } else if (mod == QLatin1String("diary")) {
         m_stack->setCurrentIndex(1);
-        m_diarySidebar->show();
-        m_docSidebar->hide();
+        toggleSidebarCollapsed(m_sidebarCollapsed, false);
         m_metaRow->show();
         rebuildTree(true);
         refreshCalendarMarks();
@@ -1445,8 +1581,7 @@ void MainWindow::goModule(const QString &module)
         }
     } else if (mod == QLatin1String("doc")) {
         m_stack->setCurrentIndex(1);
-        m_docSidebar->show();
-        m_diarySidebar->hide();
+        toggleSidebarCollapsed(m_sidebarCollapsed, false);
         m_metaRow->hide();
         rebuildTree(false);
         TreeNode *node = m_doc->get(m_currentDocId);
