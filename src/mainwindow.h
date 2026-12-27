@@ -5,6 +5,7 @@
 #include <QList>
 #include <QMainWindow>
 #include <QPointer>
+#include <QSharedPointer>
 #include <QString>
 #include <QTextCharFormat>
 
@@ -53,6 +54,15 @@ struct TableStyleProps {
     bool fixedRowHeight = false;  // true = 固定行高，false = 最小行高
 };
 
+class MainWindow;
+
+// 主窗口生命周期令牌：后台线程通过它安全判断窗口是否已销毁，
+// 避免窗口析构后仍回调已释放的 MainWindow（退出/切换时的崩溃源）
+struct MainWindowLife {
+    MainWindow *win = nullptr;
+    bool alive = true;
+};
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
@@ -92,12 +102,15 @@ private:
     void loadStores();
     void scheduleSave();
     void onEditorModified();
+    void onMetaModified();
     void saveCurrentNode();
     void saveCurrentNodeForPreview();
     bool flushSave();
     bool commitVault(QString *message = nullptr, bool clearPlain = false);
     bool commitVaultSync(QString *message = nullptr, bool clearPlain = false);
-    void onVaultWritten(bool ok, const QString &err, bool clearPlain);
+    void onVaultWritten(bool ok, const QString &err, bool clearPlain, bool backupAfter);
+    void showLoadMask(const QString &text);
+    void hideLoadMask();
     void showTransientHint(const QString &text);
     void refreshAllViews();
     void refreshStats();
@@ -242,15 +255,19 @@ private:
     bool m_reallyQuit = false;   // 托盘「退出程序」/ 文件→退出 才真正结束进程
     bool m_editingNode = false;
     bool m_dirty = false;               // 编辑器/title/标签是否确有未保存修改
+    bool m_contentDirty = false;        // 仅正文发生修改时才重新序列化 toHtml/toPlainText
     int m_pendingBold = -1, m_pendingItalic = -1, m_pendingUnderline = -1;
 
     QTimer *m_saveTimer = nullptr;
     QTimer *m_vaultTimer = nullptr;
     QTimer *m_hintTimer = nullptr;
     QTimer *m_fmtTimer = nullptr;   // 格式按钮状态节流刷新，避免拖选时每像素刷新
+    QTimer *m_wordTimer = nullptr;  // 字数/状态栏节流刷新，避免每次按键重排
+    QTimer *m_filterTimer = nullptr; // 侧栏筛选防抖，避免输入每个字符都整树重建
+    bool m_filterTimerDiary = true;
 
     // 异步加密写回：避免 PBKDF2 阻塞 UI 线程导致点击迟钝
-    QThread *m_vaultThread = nullptr;
+    QPointer<QThread> m_vaultThread;
     QObject *m_vaultWorker = nullptr;
     bool m_vaultBusy = false;
     bool m_vaultPending = false;
@@ -258,6 +275,7 @@ private:
     bool m_backupAfterVault = false;   // 关闭窗口：本次加密写回完成后生成一份备份（仅保留最近 3 份）
     bool m_vaultLastOk = true;
     QString m_vaultLastError;
+    QSharedPointer<MainWindowLife> m_life;
 
     // 外框
     TitleBar *m_titleBar = nullptr;
@@ -316,6 +334,7 @@ private:
     QPushButton *m_nextDayBtn = nullptr;
     QPushButton *m_exportBtn = nullptr;
     RichTextEdit *m_editor = nullptr;
+    QLabel *m_loadMask = nullptr;      // 大文档加载遮罩（异步刷新提示）
 
     // 搜索页
     QLineEdit *m_searchEdit = nullptr;

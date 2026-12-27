@@ -18,6 +18,7 @@
 #include <QColor>
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -484,6 +485,9 @@ void MainWindow::importFolderDialog(bool diary, const QString &targetId)
     while (store->findByParentName(tryFolder, QStringLiteral("folder"), parentId))
         tryFolder = QString("%1 (%2)").arg(folderName).arg(fi2++);
     TreeNode *folder = store->add(tryFolder, QStringLiteral("folder"), parentId);
+    // TreeStore 以 QHash 存储节点，后续 add() 可能触发 rehash 使 TreeNode* 失效，
+    // 循环里只保留 id，避免使用悬空指针导致崩溃
+    const QString folderId = folder ? folder->id : QString();
     QString firstId;
     int okCount = 0, skipCount = 0;
     QApplication::setOverrideCursor(Qt::WaitCursor);
@@ -497,7 +501,7 @@ void MainWindow::importFolderDialog(bool diary, const QString &targetId)
         QString name = r.title.isEmpty() ? QFileInfo(path).completeBaseName() : r.title;
         QString tryName = name;
         int idx = 2;
-        while (folder && store->findByParentName(tryName, nodeKind, folder->id))
+        while (!folderId.isEmpty() && store->findByParentName(tryName, nodeKind, folderId))
             tryName = QString("%1 (%2)").arg(name).arg(idx++);
         QJsonObject data;
         data.insert("title", name);
@@ -521,14 +525,14 @@ void MainWindow::importFolderDialog(bool diary, const QString &targetId)
             data.insert("orig_path", QStringLiteral("原文件/") + QFileInfo(dst).fileName());
             data.insert("orig_size", (double)QFileInfo(path).size());
         }
-        TreeNode *n = folder ? store->add(tryName, nodeKind, folder->id, data) : nullptr;
+        TreeNode *n = folderId.isEmpty() ? nullptr : store->add(tryName, nodeKind, folderId, data);
         if (firstId.isEmpty() && n)
             firstId = n->id;
         ++okCount;
         QApplication::processEvents();
     }
-    if (okCount == 0 && targetIsFile && folder)
-        store->remove(folder->id);
+    if (okCount == 0 && targetIsFile && !folderId.isEmpty())
+        store->remove(folderId);
     store->save();
     QApplication::restoreOverrideCursor();
     refreshStats();
@@ -985,7 +989,12 @@ void MainWindow::onSearchChunk()
     const int kMax = 200;
     const int kChunk = qMax(12, qMin(64, m_searchQueue.size() / 8));
     int processed = 0;
+    // 按时间预算分块：大文档单条 indexOf 可能就要十几毫秒，固定条数会让一帧卡住
+    QElapsedTimer budget;
+    budget.start();
     while (m_searchCursor < m_searchQueue.size() && processed < kChunk && m_searchCount < kMax) {
+        if (processed > 0 && budget.elapsed() >= 12)
+            break;
         const QString entry = m_searchQueue.at(m_searchCursor++);
         ++processed;
         const bool diary = entry.startsWith(QLatin1Char('d'));

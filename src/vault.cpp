@@ -402,12 +402,26 @@ static bool safeName(const QString &n)
     return !n.isEmpty() && n == QFileInfo(n).fileName() && n != "." && n != "..";
 }
 
-int restore(const QJsonObject &payload, const QString &workdir)
+int restore(const QJsonObject &payload, const QString &workdir,
+            const std::function<void(double)> &progress)
 {
     clearCollectCache();
     QDir().mkpath(workdir);
     int n = 0;
     QJsonObject files = payload.value("files").toObject();
+    QJsonObject dirs = payload.value("dirs").toObject();
+    int total = files.size();
+    for (auto dit = dirs.constBegin(); dit != dirs.constEnd(); ++dit) {
+        if (dataDirs().contains(dit.key()))
+            total += dit.value().toObject().size();
+    }
+    int done = 0;
+    auto tick = [&]() {
+        ++done;
+        if (progress)
+            progress(total > 0 ? qMin(1.0, (double)done / (double)total) : 1.0);
+    };
+    if (progress) progress(0.0);
     for (auto it = files.begin(); it != files.end(); ++it) {
         const QString name = it.key();
         if (!safeName(name)) continue;
@@ -415,20 +429,20 @@ int restore(const QJsonObject &payload, const QString &workdir)
                                                    : QString::fromUtf8(QJsonDocument(it.value().toObject()).toJson(QJsonDocument::Compact));
         QSaveFile out(QDir(workdir).filePath(name));
         out.setDirectWriteFallback(true);
-        if (!out.open(QIODevice::WriteOnly)) continue;
+        if (!out.open(QIODevice::WriteOnly)) { tick(); continue; }
         out.write(text.toUtf8());
         if (out.commit()) ++n;
+        tick();
     }
-    QJsonObject dirs = payload.value("dirs").toObject();
     for (auto it = dirs.begin(); it != dirs.end(); ++it) {
         const QString d = it.key();
-        if (!dataDirs().contains(d)) continue;
+        if (!dataDirs().contains(d)) { continue; }
         QJsonObject entry = it.value().toObject();
         QString dp = QDir(workdir).filePath(d);
         QDir().mkpath(dp);
         for (auto jt = entry.begin(); jt != entry.end(); ++jt) {
             const QString fn = jt.key();
-            if (!safeName(fn)) continue;
+            if (!safeName(fn)) { tick(); continue; }
             QByteArray raw = QByteArray::fromBase64(jt.value().toString().toLatin1());
             QFile f(QDir(dp).filePath(fn));
             if (f.open(QIODevice::WriteOnly)) {
@@ -436,8 +450,10 @@ int restore(const QJsonObject &payload, const QString &workdir)
                 f.close();
                 ++n;
             }
+            tick();
         }
     }
+    if (progress) progress(1.0);
     return n;
 }
 

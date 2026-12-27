@@ -93,22 +93,49 @@ int main(int argc, char **argv)
     payload.remove("text");
     payload.insert("files", QJsonObject{{"日记目录.json", "{\"root\":\"r\"}"}});
     payload.insert("dirs", QJsonObject{{"图片", QJsonObject{{"a.png", QString::fromLatin1(QByteArray("PNGDATA").toBase64())}}}});
+    {
+        int progressCalls = 0;
+        double lastProgress = -1.0;
+        const int restored = Vault::restore(payload, tmp.absoluteFilePath("work"),
+                                            [&](double p) { ++progressCalls; lastProgress = p; });
+        CHECK(restored == 2, "仓库还原文件与图片");
+        CHECK(progressCalls >= 2 && lastProgress >= 0.999, "仓库还原进度回调有效");
+        CHECK(QFileInfo::exists(tmp.absoluteFilePath("work/日记目录.json")), "还原明文写入");
+        CHECK(QFileInfo::exists(tmp.absoluteFilePath("work/图片/a.png")), "还原图片写入");
+    }
 
-    // 6. TreeStore
+    // 6. TreeStore（含子节点索引在增/移/删后的正确性）
     TreeStore ts(tmp.absoluteFilePath("tree.json"));
     TreeNode *f1 = ts.add("工作", "folder");
-    TreeNode *d1 = ts.add("2026-12-20", "diary", f1->id, QJsonObject{{"content_html", "<p>hi</p>"}});
-    TreeNode *d2 = ts.add("2026-12-21", "diary", f1->id);
-    QVector<TreeNode *> kids = ts.children(f1->id);
+    const QString f1Id = f1->id;
+    TreeNode *d1 = ts.add("2026-12-20", "diary", f1Id, QJsonObject{{"content_html", "<p>hi</p>"}});
+    const QString d1Id = d1->id;
+    TreeNode *d2 = ts.add("2026-12-21", "diary", f1Id);
+    const QString d2Id = d2->id;
+    QVector<TreeNode *> kids = ts.children(f1Id);
     CHECK(kids.size() == 2, "树子节点数量");
     CHECK(kids.value(0)->name == "2026-12-21", "日记倒序排列");
-    CHECK(ts.rename(d2->id, "2026-12-22"), "重命名");
-    CHECK(!ts.move(f1->id, d2->id), "禁止移入非文件夹");
+    CHECK(ts.rename(d2Id, "2026-12-22"), "重命名");
+    CHECK(!ts.move(f1Id, d2Id), "禁止移入非文件夹");
+    // 新增节点后索引即时可见
+    TreeNode *f2 = ts.add("归档", "folder");
+    const QString f2Id = f2->id;
+    CHECK(ts.children(ts.root).size() == 2, "新增文件夹后根索引正确");
+    // 移动节点后旧父/新父子节点索引均即时更新
+    CHECK(ts.move(d1Id, f2Id), "移动节点到新目录");
+    CHECK(ts.children(f1Id).size() == 1 && ts.children(f2Id).size() == 1, "移动后父子索引即时更新");
+    CHECK(ts.children(f2Id).value(0)->id == d1Id, "移动后新目录子节点正确");
+    CHECK(ts.findByParentName("2026-12-20", "diary", f2Id) != nullptr, "索引查找命中");
+    CHECK(ts.findByParentName("2026-12-20", "diary", f1Id) == nullptr, "索引查找旧父未命中");
+    // 删除节点后索引即时更新
+    const QStringList removed = ts.remove(f2Id);
+    CHECK(removed.contains(d1Id), "删除目录返回子树全部节点");
+    CHECK(ts.children(ts.root).size() == 1 && ts.children(ts.root).value(0)->id == f1Id, "删除后根索引正确");
     CHECK(ts.save(), "树保存");
     TreeStore ts2(tmp.absoluteFilePath("tree.json"));
     CHECK(ts2.nodes.size() == ts.nodes.size(), "树重载一致");
-    CHECK(ts2.pathOf(d1->id).join("/").endsWith("工作/2026-12-20"), "节点路径");
-    auto mg = ts2.merge(d1->id, f1->id);
+    CHECK(ts2.pathOf(d2Id).join("/").endsWith("工作/2026-12-22"), "节点路径（重命名后）");
+    auto mg = ts2.merge(d2Id, f1Id);
     CHECK(!mg.first, "禁止把同目录节点合并到父目录(移动无效, 但同父)");
 
     // 7. HTML 压缩兼容

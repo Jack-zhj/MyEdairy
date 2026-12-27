@@ -10,6 +10,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QImageReader>
 #include <QIODevice>
 #include <QSaveFile>
@@ -222,6 +223,18 @@ QString resolvePath(const QString &srcIn)
         || low.startsWith("//") || low.startsWith("about:") || low.startsWith("javascript:")
         || low.startsWith("cid:"))
         return QString();
+    // 图片以内容哈希命名且不会原地覆盖：缓存已解析成功的相对路径，
+    // 大文档大量图片重绘/滚动时不再对每个 src 反复做多路 QFileInfo 磁盘探测
+    static QHash<QString, QString> s_hitCache;
+    static QMutex s_hitMutex;
+    const QString cacheKey = g_baseDir + QLatin1Char('|') + v;
+    {
+        QMutexLocker lk(&s_hitMutex);
+        auto it = s_hitCache.constFind(cacheKey);
+        if (it != s_hitCache.constEnd())
+            return it.value();
+    }
+    QString resolved;
     QStringList variants;
     variants << v;
     QString decoded = QUrl::fromPercentEncoding(v.toUtf8());
@@ -255,11 +268,21 @@ QString resolvePath(const QString &srcIn)
                   << QDir(imageDir(false)).filePath(q);
         }
         for (const QString &t : tries) {
-            if (!t.isEmpty() && QFileInfo(t).isFile())
-                return QFileInfo(t).absoluteFilePath();
+            if (!t.isEmpty() && QFileInfo(t).isFile()) {
+                resolved = QFileInfo(t).absoluteFilePath();
+                break;
+            }
         }
+        if (!resolved.isEmpty())
+            break;
     }
-    return QString();
+    if (!resolved.isEmpty()) {
+        QMutexLocker lk(&s_hitMutex);
+        if (s_hitCache.size() > 4096)
+            s_hitCache.clear();
+        s_hitCache.insert(cacheKey, resolved);
+    }
+    return resolved;
 }
 
 QImage loadImage(const QString &src)

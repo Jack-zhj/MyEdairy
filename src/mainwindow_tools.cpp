@@ -397,11 +397,8 @@ void MainWindow::refreshCurrentView()
     rebuildTree(true);
     rebuildTree(false);
     refreshAllViews();
-    if (m_editingNode && !m_editNodeId.isEmpty()) {
-        bool diary = m_editNodeIsDiary;
-        if (TreeNode *n = (diary ? m_diary : m_doc)->get(m_editNodeId))
-            openNode(diary, n);
-    }
+    // 刷新只重建目录树/统计/日历，不重新打开当前节点：
+    // 当前编辑器内容已是最新，重新 setHtml 大文档会带来明显卡顿
 }
 
 // ============================================================ Markdown 模式 / 粘贴图片

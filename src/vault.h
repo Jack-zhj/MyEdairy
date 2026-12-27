@@ -47,7 +47,8 @@ bool verifyPassword(const QString &path, const QString &password, QJsonObject *p
 QStringList dataFiles();
 QStringList dataDirs();
 QJsonObject collect(const QString &workdir);
-int restore(const QJsonObject &payload, const QString &workdir);
+int restore(const QJsonObject &payload, const QString &workdir,
+            const std::function<void(double)> &progress = nullptr);
 int purgePlaintext(const QString &workdir);
 // 清空「原文件 / 图片」Base64 收集缓存（还原或清理明文后调用）
 void clearCollectCache();

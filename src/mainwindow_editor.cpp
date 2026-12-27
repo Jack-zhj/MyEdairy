@@ -110,6 +110,9 @@ void MainWindow::rebuildTree(bool diary)
         delegate->setKeyword(filter);
 
     tw->blockSignals(true);
+    tw->setUpdatesEnabled(false);
+    if (auto *nt = qobject_cast<NodeTreeWidget *>(tw))
+        nt->clearDropTarget();   // 防止重建后拖拽高亮指向已删除的 item
     tw->clear();
 
     std::function<QList<QTreeWidgetItem *>(const QString &, bool)> build =
@@ -159,6 +162,7 @@ void MainWindow::rebuildTree(bool diary)
     for (QTreeWidgetItem *it : top)
         tw->addTopLevelItem(it);
     tw->expandAll();
+    tw->setUpdatesEnabled(true);
     tw->blockSignals(false);
     highlightTreeKeyword(diary, filter);
     if (!selectedId.isEmpty())
@@ -961,8 +965,10 @@ void MainWindow::clearEditor()
     m_loading = true;
     m_editingNode = false;
     m_dirty = false;
+    m_contentDirty = false;
     clearEditorHighlight();
     cancelFormatBrush();
+    hideLoadMask();
     m_editNodeId.clear();
     m_previewing = false;
     m_mdMode = false;
@@ -993,6 +999,7 @@ void MainWindow::openNode(bool diary, TreeNode *node)
 
     m_loading = true;
     m_dirty = false;
+    m_contentDirty = false;
     clearEditorHighlight();
     cancelFormatBrush();
     m_previewing = false;
@@ -1028,9 +1035,28 @@ void MainWindow::openNode(bool diary, TreeNode *node)
         m_fmtBar->setEnabled(!m_previewing);
 
     m_editor->setReadOnly(false);
+    // 大文档加载优化：
+    //   1) 超过阈值时先显示加载遮罩并让出一次事件循环，避免点击后界面“假死转圈”无反馈；
+    //   2) 加载期间关闭重绘与撤销记录，setHtml 不再边解析边排版/记录整篇撤销命令，实测耗时降到约 1/3；
+    //   3) 完成后恢复撤销能力并标记文档未修改。
+    const int kBigDocBytes = 512 * 1024;
+    QTextDocument *doc = m_editor->document();
+    auto maskText = [](int bytes) {
+        return QStringLiteral("正在打开大文档（约 %1 MB）…")
+            .arg(QString::number(bytes / 1048576.0, 'f', 1));
+    };
     if (m_mdMode) {
-        m_editor->setPlainText(data.value("content").toString());
+        const QString plain = data.value("content").toString();
+        if (plain.size() > kBigDocBytes)
+            showLoadMask(maskText(plain.size()));
+        m_editor->setUpdatesEnabled(false);
+        doc->setUndoRedoEnabled(false);
+        m_editor->setPlainText(plain);
         m_editor->setPlaceholderText(QStringLiteral("支持 Markdown：# 标题、- 列表、**加粗**、`代码`、```代码块```"));
+        doc->setModified(false);
+        doc->setUndoRedoEnabled(true);
+        m_editor->setUpdatesEnabled(true);
+        hideLoadMask();
     } else {
         QString html = data.value("content_html").toString();
         if (HtmlStore::isPacked(html))
@@ -1045,11 +1071,19 @@ void MainWindow::openNode(bool diary, TreeNode *node)
                 html = h;
             }
         }
+        if (html.size() > kBigDocBytes)
+            showLoadMask(maskText(html.size()));
+        m_editor->setUpdatesEnabled(false);
+        doc->setUndoRedoEnabled(false);
         if (html.isEmpty())
             m_editor->clear();
         else
             m_editor->setHtml(html);
         m_editor->setPlaceholderText(diary ? QStringLiteral("写下今天发生的事…") : QStringLiteral("开始写文档…"));
+        doc->setModified(false);
+        doc->setUndoRedoEnabled(true);
+        m_editor->setUpdatesEnabled(true);
+        hideLoadMask();
     }
     QTextCursor start = m_editor->textCursor();
     start.movePosition(QTextCursor::Start);

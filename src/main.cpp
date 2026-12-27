@@ -16,10 +16,12 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QMessageBox>
+#include <QProgressDialog>
 #include <QSaveFile>
 #include <QSharedMemory>
 #include <QStyleFactory>
 #include <cstdio>
+#include <memory>
 
 namespace {
 
@@ -139,6 +141,42 @@ int main(int argc, char *argv[])
     QJsonObject payload;
     QString lastError;
 
+    // 解锁 / 还原大仓库期间显示进度，避免登录窗口关闭后主界面迟迟不出、用户以为程序卡死
+    std::unique_ptr<QProgressDialog> splash;
+    auto ensureSplash = [&](const QString &text) {
+        if (!splash) {
+            splash.reset(new QProgressDialog(text, QString(), 0, 100));
+            // 去掉关闭按钮与帮助按钮：解锁/还原期间不允许误关导致状态不明
+            splash->setWindowFlags(Qt::Dialog | Qt::CustomizeWindowHint | Qt::WindowTitleHint);
+            splash->setWindowTitle(QStringLiteral("记事本"));
+            splash->setCancelButton(nullptr);
+            splash->setMinimumDuration(0);
+            splash->setAutoClose(false);
+            splash->setAutoReset(false);
+            splash->setWindowModality(Qt::ApplicationModal);
+            splash->setMinimumWidth(420);
+            splash->setValue(0);
+            splash->show();
+        } else {
+            splash->setLabelText(text);
+            splash->setValue(0);
+        }
+        splash->setValue(1);
+        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    };
+    auto splashProgress = [&](double p) {
+        if (!splash)
+            return;
+        splash->setValue(qBound(1, int(p * 100.0), 100));
+        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    };
+    auto closeSplash = [&]() {
+        if (splash) {
+            splash->close();
+            splash.reset();
+        }
+    };
+
     for (;;) {
         AuthDialog dlg(workDir, iniPath, dataDir, vaultPath);
         if (!lastError.isEmpty())
@@ -161,8 +199,10 @@ int main(int argc, char *argv[])
         if (vaultExists) {
             QString err;
             payload = QJsonObject();
-            if (!Vault::load(vaultPath, password, &payload, &err)) {
+            ensureSplash(QStringLiteral("正在解锁加密仓库…"));
+            if (!Vault::load(vaultPath, password, &payload, &err, splashProgress)) {
                 lastError = QStringLiteral("解锁失败：%1").arg(err);
+                closeSplash();
                 continue;
             }
             // 用仓库内的账号信息校验本次登录（跨设备 / 切换仓库场景）
@@ -173,11 +213,13 @@ int main(int argc, char *argv[])
                 accFromVault = QJsonDocument::fromJson(accText.toUtf8()).object();
             if (accFromVault.isEmpty()) {
                 lastError = QStringLiteral("仓库缺少账号信息，无法验证登录");
+                closeSplash();
                 continue;
             }
             if (accFromVault.value("username").toString() != username
                 || !Account::verifyPassword(accFromVault, password)) {
                 lastError = QStringLiteral("用户名或密码错误，请重新输入");
+                closeSplash();
                 continue;
             }
             account = accFromVault;
@@ -208,8 +250,10 @@ int main(int argc, char *argv[])
         dirs.insert("图片", QJsonObject());
         payload.insert("dirs", dirs);
         QString err;
+        ensureSplash(QStringLiteral("正在创建加密仓库…"));
         if (!Vault::save(payload, password, vaultPath, &err)) {
             lastError = QStringLiteral("创建加密仓库失败：%1").arg(err);
+            closeSplash();
             continue;
         }
         account = acc;
@@ -221,6 +265,7 @@ int main(int argc, char *argv[])
     }
 
     // ---------------- 还原明文到工作目录（先清理上次残留）
+    ensureSplash(QStringLiteral("正在还原数据到工作目录…"));
     for (const QString &name : Vault::dataFiles()) {
         if (name == QLatin1String("account.json"))
             continue;
@@ -234,7 +279,7 @@ int main(int argc, char *argv[])
                 QFile::remove(fi.absoluteFilePath());
         }
     }
-    Vault::restore(payload, workDir);
+    Vault::restore(payload, workDir, splashProgress);
     writeFileAtomic(QDir(workDir).filePath("account.json"),
                     QJsonDocument(account).toJson(QJsonDocument::Indented));
 
@@ -245,7 +290,9 @@ int main(int argc, char *argv[])
     paths.iniPath = iniPath;
     paths.vaultPath = vaultPathFinal;
 
+    ensureSplash(QStringLiteral("正在准备界面…"));
     auto *win = new MainWindow(paths, account, password);
+    closeSplash();
     win->show();
 
     QObject::connect(&ipcServer, &QLocalServer::newConnection, [&]() {

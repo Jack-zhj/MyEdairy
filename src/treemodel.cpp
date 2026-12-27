@@ -94,13 +94,18 @@ void TreeStore::load(const QString &rootName)
                 nodes.insert(it.key(), n);
             }
             root = obj.value("root").toString();
-            if (nodes.contains(root))
+            if (nodes.contains(root)) {
+                m_childIndex.clear();
+                m_childIndexReady = false;
                 return;
+            }
             nodes.clear();
         }
     }
     m_nodeJsonCache.clear();
     m_dirtyNodes.clear();
+    m_childIndex.clear();
+    m_childIndexReady = false;
     root = newId("root");
     TreeNode r;
     r.id = root;
@@ -189,12 +194,25 @@ QString TreeStore::parentOf(const TreeNode *n) const
 
 QVector<TreeNode *> TreeStore::children(const QString &parentId, const QStringList &kinds)
 {
+    // 首次使用或结构变化后按 parent 建一次性索引；之前每次 children() 都要扫全表（树重建 O(n^2)）
+    if (!m_childIndexReady) {
+        m_childIndex.clear();
+        for (auto it = nodes.constBegin(); it != nodes.constEnd(); ++it) {
+            const TreeNode &n = it.value();
+            if (n.id == root)
+                continue;
+            m_childIndex[parentOf(&n)].append(n.id);
+        }
+        m_childIndexReady = true;
+    }
     QVector<TreeNode *> items;
-    for (auto it = nodes.begin(); it != nodes.end(); ++it) {
-        TreeNode *n = &it.value();
-        if (n->id == root)
-            continue;
-        if (parentOf(n) != parentId)
+    const auto idxIt = m_childIndex.constFind(parentId);
+    if (idxIt == m_childIndex.constEnd())
+        return items;
+    items.reserve(idxIt->size());
+    for (const QString &id : idxIt.value()) {
+        TreeNode *n = get(id);
+        if (!n || n->id == root)
             continue;
         if (!kinds.isEmpty() && !kinds.contains(n->kind))
             continue;
@@ -261,14 +279,24 @@ bool TreeStore::isDescendant(const QString &nodeId, const QString &ancestorId)
 
 TreeNode *TreeStore::findByParentName(const QString &name, const QString &kind, const QString &parentId)
 {
+    if (!parentId.isEmpty()) {
+        // 指定父节点时走子节点索引，避免导入大量文件时反复全表扫描
+        for (TreeNode *n : children(parentId)) {
+            if (n->name != name)
+                continue;
+            if (!kind.isEmpty() && n->kind != kind)
+                continue;
+            return n;
+        }
+        return nullptr;
+    }
     for (auto it = nodes.begin(); it != nodes.end(); ++it) {
         TreeNode *n = &it.value();
         if (n->name != name)
             continue;
         if (!kind.isEmpty() && n->kind != kind)
             continue;
-        if (parentId.isEmpty() || parentOf(n) == parentId)
-            return n;
+        return n;
     }
     return nullptr;
 }
@@ -294,7 +322,16 @@ TreeNode *TreeStore::add(const QString &name, const QString &kind, const QString
     n.data = data;
     n.contentLen = data.value("content").toString().size();
     n.createdAt = n.updatedAt = QDateTime::currentMSecsSinceEpoch();
+    const bool existed = nodes.contains(nid);
     nodes.insert(nid, n);
+    if (existed) {
+        m_childIndex.clear();
+        m_childIndexReady = false;
+    } else if (m_childIndexReady) {
+        if (!m_childIndex.contains(pid))
+            m_childIndex.insert(pid, QVector<QString>());
+        m_childIndex[pid].append(nid);
+    }
     invalidateNodeCache(nid);
     dirty = true;
     return &nodes[nid];
@@ -345,6 +382,9 @@ QStringList TreeStore::remove(const QString &nodeId)
         m_nodeJsonCache.remove(i);
         m_dirtyNodes.remove(i);
     }
+    // 删除含整棵子树，直接失效索引，下次 children 调用时重建
+    m_childIndex.clear();
+    m_childIndexReady = false;
     dirty = true;
     return ids;
 }
@@ -364,8 +404,17 @@ bool TreeStore::move(const QString &nodeId, const QString &newParentId)
         return false;
     if (parentOf(n) == np)
         return false;
+    const QString oldParent = nodes.contains(n->parent) ? n->parent : root;
     n->parent = np;
     n->updatedAt = QDateTime::currentMSecsSinceEpoch();
+    if (m_childIndexReady) {
+        auto oldCi = m_childIndex.find(oldParent);
+        if (oldCi != m_childIndex.end())
+            oldCi->removeAll(nodeId);
+        if (!m_childIndex.contains(np))
+            m_childIndex.insert(np, QVector<QString>());
+        m_childIndex[np].append(nodeId);
+    }
     invalidateNodeCache(nodeId);
     dirty = true;
     return true;
@@ -380,6 +429,9 @@ QPair<bool, QString> TreeStore::merge(const QString &srcId, const QString &dstId
     if (src->id == root)
         return qMakePair(false, QStringLiteral("不能合并根目录"));
     invalidateNodeCache();
+    // 合并会直接改动多个节点的 parent / 删除节点，重建索引以避免脏索引
+    m_childIndex.clear();
+    m_childIndexReady = false;
 
     // 文件 -> 文件：合并业务数据（目标优先）
     if (src->kind != "folder" && dst->kind != "folder") {

@@ -368,14 +368,28 @@ bool looksLikeCode(const QString &text)
 
 bool looksLikeMarkdown(const QString &text)
 {
-    QString s = text;
+    // 只检查前 300 行：原实现先对整串 trimmed() 再 split('\n')，数 MB 正文打开时
+    // 会产生大字符串拷贝与上万个分片，是打开大文档卡顿的来源之一。
+    int start = 0;
+    const int total = text.size();
+    while (start < total && text.at(start).isSpace())
+        ++start;
+    if (total - start < 3)
+        return false;
+    int endPos = total;
+    int lineBreaks = 0;
+    for (int i = start; i < total; ++i) {
+        if (text.at(i) == QLatin1Char('\n') && ++lineBreaks >= 300) {
+            endPos = i;
+            break;
+        }
+    }
+    const QString s = text.mid(start, endPos - start);
     if (s.trimmed().size() < 3)
         return false;
     int score = 0;
     bool strong = false;
     QStringList lines = s.split('\n');
-    if (lines.size() > 300)
-        lines = lines.mid(0, 300);
     static const QRegularExpression mdLink(QStringLiteral("^\\s*\\[[^\\]]+\\]\\([^)]+\\)"));
     static const QRegularExpression boldRe(QStringLiteral("\\*\\*[^*\\n]+\\*\\*"));
     static const QRegularExpression codeRe(QStringLiteral("`[^`\\n]+`"));

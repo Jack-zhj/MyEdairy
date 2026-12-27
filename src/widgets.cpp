@@ -351,10 +351,12 @@ void RichTextEdit::contextMenuEvent(QContextMenuEvent *e)
         QAction *aTbl = menu->addAction(QStringLiteral("表格属性（宽高 / 边框磅值）…"));
         QAction *aMd = menu->addAction(QStringLiteral("一键 MD 代码修饰"));
         QAction *chosen = menu->exec(e->globalPos());
+        // 先记录命中的动作类型再销毁菜单，避免 delete 后再解引用已释放的 QAction 指针
+        const int chosenKind = (chosen == aTbl) ? 1 : ((chosen == aMd) ? 2 : 0);
         delete menu;
-        if (chosen == aTbl)
+        if (chosenKind == 1)
             emit tablePropertiesRequested();
-        else if (chosen == aMd)
+        else if (chosenKind == 2)
             emit mdCodeDecorationRequested();
     } else {
         menu->exec(e->globalPos());
@@ -430,6 +432,9 @@ void CalendarPanel::setSelectedDate(const QDate &date)
 
 void CalendarPanel::setMarkedDates(const QSet<QString> &diaryDates)
 {
+    // 日期盘 42 个按钮全量重建代价不低；每次切回日记页标记并未变化，直接跳过
+    if (m_marked == diaryDates)
+        return;
     m_marked = diaryDates;
     rebuild();
 }

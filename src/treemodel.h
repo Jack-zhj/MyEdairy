@@ -59,6 +59,10 @@ private:
     void invalidateNodeCache(const QString &id = QString());
     QHash<QString, QByteArray> m_nodeJsonCache;
     QSet<QString> m_dirtyNodes;
+
+    // parent -> 子节点 id 索引：书目重建、树重建、统计与搜索从 O(n^2) 降为 O(n)
+    QHash<QString, QVector<QString>> m_childIndex;
+    bool m_childIndexReady = false;
 };
 
 #endif // NOTEPAD_TREEMODEL_H

@@ -74,6 +74,8 @@ MainWindow::MainWindow(const AppPaths &paths, const QJsonObject &account,
                        const QString &password, QWidget *parent)
     : QMainWindow(parent), m_paths(paths), m_account(account), m_password(password)
 {
+    m_life = QSharedPointer<MainWindowLife>(new MainWindowLife);
+    m_life->win = this;
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
     setWindowTitle(AppVersion::title());
     setWindowIcon(QIcon(QDir(m_paths.appDir).filePath("app.ico")));
@@ -100,6 +102,26 @@ MainWindow::MainWindow(const AppPaths &paths, const QJsonObject &account,
     m_fmtTimer->setSingleShot(true);
     m_fmtTimer->setInterval(45);
     connect(m_fmtTimer, &QTimer::timeout, this, &MainWindow::updateFormatButtons);
+
+    // 字数与状态栏刷新节流：大文档下每次按键都 setText 会造成多余的重排/重绘
+    m_wordTimer = new QTimer(this);
+    m_wordTimer->setSingleShot(true);
+    m_wordTimer->setInterval(140);
+    connect(m_wordTimer, &QTimer::timeout, this, &MainWindow::updateWordCount);
+
+    // 侧栏筛选防抖：连续输入时不重复重建整棵树与全文扫描
+    m_filterTimer = new QTimer(this);
+    m_filterTimer->setSingleShot(true);
+    m_filterTimer->setInterval(45);
+    connect(m_filterTimer, &QTimer::timeout, this, [this]() {
+        if (m_filterTimerDiary) {
+            rebuildTree(true);
+            highlightEditorKeyword(m_diaryFilter ? m_diaryFilter->text().trimmed() : QString());
+        } else {
+            rebuildTree(false);
+            highlightEditorKeyword(m_docFilter ? m_docFilter->text().trimmed() : QString());
+        }
+    });
 
     m_hintTimer = new QTimer(this);
     m_hintTimer->setSingleShot(true);
@@ -201,6 +223,14 @@ MainWindow::MainWindow(const AppPaths &paths, const QJsonObject &account,
 
 MainWindow::~MainWindow()
 {
+    if (m_life) {
+        m_life->alive = false;
+        m_life->win = nullptr;
+    }
+    // 退出时若后台加密写回线程仍在运行，等待其结束，避免与同步提交并发写同一仓库或
+    // 进程销毁 QThread 对象时线程仍在使用已释放资源
+    if (m_vaultThread && m_vaultThread->isRunning())
+        m_vaultThread->wait();
     delete m_diary;
     delete m_doc;
 }
@@ -275,7 +305,18 @@ void MainWindow::loadStores()
 
 void MainWindow::scheduleSave()
 {
-    m_saveTimer->start();
+    if (!m_saveTimer)
+        return;
+    // 文档越大，整页 toHtml + 压缩越慢：按规模自适应防抖，降低保存次数；
+    // 切换节点、最小化到托盘、退出、Ctrl+S 时仍会立即强制保存，不丢内容。
+    int interval = 1200;
+    if (m_editor && m_editor->document()) {
+        const int chars = m_editor->document()->characterCount();
+        if (chars > 1500000) interval = 3800;
+        else if (chars > 350000) interval = 2600;
+        else if (chars > 80000) interval = 1700;
+    }
+    m_saveTimer->start(interval);
 }
 
 void MainWindow::onEditorModified()
@@ -283,14 +324,54 @@ void MainWindow::onEditorModified()
     if (m_loading || m_previewing)
         return;
     m_dirty = true;
-    if (m_saveState)
-        m_saveState->setText(QStringLiteral("正在输入…"));
+    m_contentDirty = true;
+    const QString typing = QStringLiteral("正在输入…");
+    if (m_saveState && m_saveState->text() != typing)
+        m_saveState->setText(typing);
     // 中文输入法组合期间延后保存，避免打断拼音输入
     if (m_editor && m_editor->isComposing()) {
         m_saveTimer->start(1000);
         return;
     }
     scheduleSave();
+}
+
+void MainWindow::onMetaModified()
+{
+    if (m_loading || m_previewing || !m_editingNode)
+        return;
+    m_dirty = true;   // 不置 m_contentDirty：仅标题/标签/心情变化时无需重建整篇 HTML
+    const QString typing = QStringLiteral("正在输入…");
+    if (m_saveState && m_saveState->text() != typing)
+        m_saveState->setText(typing);
+    if (m_editor && m_editor->isComposing()) {
+        m_saveTimer->start(1000);
+        return;
+    }
+    scheduleSave();
+}
+
+void MainWindow::showLoadMask(const QString &text)
+{
+    if (!m_loadMask || !m_editor)
+        return;
+    const QHash<QString, QString> pal = Theme::palette(m_themeKey);
+    m_loadMask->setStyleSheet(QStringLiteral("QLabel#loadMask{background:%1;color:%2;font-size:15px;border:1px solid %3;}")
+                                  .arg(pal.value(QStringLiteral("panel"), QStringLiteral("#fffdf8")),
+                                       pal.value(QStringLiteral("sub"), QStringLiteral("#7a6a55")),
+                                       pal.value(QStringLiteral("line"), QStringLiteral("#e5ddcf"))));
+    m_loadMask->setText(text);
+    m_loadMask->setGeometry(m_editor->rect());
+    m_loadMask->show();
+    m_loadMask->raise();
+    // 先把遮罩/状态提示绘制出来，再进入耗时的 setHtml 解析，用户能立刻看到反馈
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+}
+
+void MainWindow::hideLoadMask()
+{
+    if (m_loadMask && m_loadMask->isVisible())
+        m_loadMask->hide();
 }
 
 void MainWindow::saveCurrentNode()
@@ -307,14 +388,18 @@ void MainWindow::saveCurrentNode()
     QJsonObject data = node->data;
     QString title = m_titleEdit ? m_titleEdit->text().trimmed() : QString();
     data.insert("title", title);
-    if (m_mdMode) {
-        data.insert("md", true);
-        data.insert("content", m_editor->toPlainText());
-        data.insert("content_html", QString());
-    } else {
-        data.insert("md", false);
-        data.insert("content", m_editor->toPlainText());
-        data.insert("content_html", m_editor->toHtml());
+    // 正文未改动（只改了标题/标签/心情）时沿用原有 content / content_html：
+    // 大文档无需重复 toPlainText + toHtml + 压缩，保存耗时从数百毫秒降到毫秒级
+    if (m_contentDirty) {
+        if (m_mdMode) {
+            data.insert("md", true);
+            data.insert("content", m_editor->toPlainText());
+            data.insert("content_html", QString());
+        } else {
+            data.insert("md", false);
+            data.insert("content", m_editor->toPlainText());
+            data.insert("content_html", m_editor->toHtml());
+        }
     }
     if (activeIsDiary()) {
         data.insert("mood", m_moodCombo ? m_moodCombo->currentText() : QString());
@@ -326,11 +411,15 @@ void MainWindow::saveCurrentNode()
     store->setData(node->id, data);
     bool ok = store->save();
     m_dirty = false;
+    m_contentDirty = false;
     if (m_saveState)
         m_saveState->setText(QStringLiteral("已保存 %1").arg(QTime::currentTime().toString("HH:mm:ss")));
     if (!ok && m_saveState)
         m_saveState->setText(QStringLiteral("保存失败（磁盘不可写）"));
-    updateWordCount();
+    if (m_wordTimer)
+        m_wordTimer->start();
+    else
+        updateWordCount();
     if (m_module == QLatin1String("home"))
         refreshStats();
     // 防抖后加密写回仓库：每次保存都重新计时，只在停止编辑后触发
@@ -375,6 +464,7 @@ bool MainWindow::commitVaultSync(QString *msg, bool clearPlain)
 
 bool MainWindow::commitVault(QString *msg, bool clearPlain)
 {
+    Q_UNUSED(msg);
     // 始终在后台线程完成「收集 + PBKDF2 + AES 写回」，
     // 避免 20 万次 PBKDF2 及全量文件读取阻塞 UI 造成鼠标点击迟钝
     if (m_vaultBusy) {
@@ -386,34 +476,39 @@ bool MainWindow::commitVault(QString *msg, bool clearPlain)
     const QString password = m_password;
     const QString vaultPath = m_paths.vaultPath;
     const QString workDir = m_paths.workDir;
+    const bool backupAfter = m_backupAfterVault;
+    m_backupAfterVault = false;
     m_vaultBusy = true;
-    // 工作目录收集（读取全部文件并 Base64 图片/原文件）也放到后台线程，
-    // 避免在 UI 线程里周期性卡住鼠标点击与文本选择。
-    auto *thread = new VaultWriterThread([this, password, vaultPath, workDir, clearPlain]() {
+    const QSharedPointer<MainWindowLife> life = m_life;
+    auto *thread = new VaultWriterThread([life, password, vaultPath, workDir, clearPlain, backupAfter]() {
         QString err;
         const QJsonObject payload = Vault::collect(workDir);
         const bool ok = Vault::save(payload, password, vaultPath, &err);
         if (ok && clearPlain)
             Vault::purgePlaintext(workDir);
-        QTimer::singleShot(0, this, [this, ok, err, clearPlain]() {
-            onVaultWritten(ok, err, clearPlain);
-        });
-    }, this);
-    m_vaultThread = thread;
-    connect(thread, &QThread::finished, this, [this, thread]() {
-        if (m_vaultThread == thread)
-            m_vaultThread = nullptr;
-        thread->deleteLater();
+        // 关闭窗口时的备份放在后台线程完成，避免在主线程做大文件硬链接/复制/目录清理
+        if (ok && backupAfter)
+            Vault::backupIfChanged(vaultPath);
+        QMetaObject::invokeMethod(qApp, [life, ok, err, clearPlain, backupAfter]() {
+            if (!life || !life->alive || !life->win)
+                return;
+            life->win->onVaultWritten(ok, err, clearPlain, backupAfter);
+        }, Qt::QueuedConnection);
     });
+    // 线程对象不挂到 this 下：否则窗口析构时会连带 delete 仍在运行的 QThread 导致进程 abort
+    m_vaultThread = thread;
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
     thread->start(QThread::LowPriority);
     return true;
 }
 
-void MainWindow::onVaultWritten(bool ok, const QString &err, bool clearPlain)
+void MainWindow::onVaultWritten(bool ok, const QString &err, bool clearPlain, bool backupAfter)
 {
     m_vaultBusy = false;
     m_vaultLastOk = ok;
     m_vaultLastError = err;
+    if (m_shutdownDone)
+        return;
     if (ok) {
         if (m_statVault)
             m_statVault->setText(Vault::info(m_paths.vaultPath).sizeText);
@@ -423,17 +518,14 @@ void MainWindow::onVaultWritten(bool ok, const QString &err, bool clearPlain)
         m_saveState->setText(QStringLiteral("加密保存失败"));
     }
     Q_UNUSED(clearPlain);
+    if (!ok && backupAfter)
+        m_backupAfterVault = true;   // 写回失败时保留退出备份请求，退出时再尝试
     if (m_vaultPending && !m_shutdownDone) {
         m_vaultPending = false;
         const bool cp = m_vaultClearPending;
         m_vaultClearPending = false;
         commitVault(nullptr, cp);
         return;
-    }
-    // 关闭窗口触发的写回：全部落盘完成后再生成当日/当次快照备份
-    if (ok && m_backupAfterVault) {
-        m_backupAfterVault = false;
-        Vault::backupIfChanged(m_paths.vaultPath);
     }
 }
 
@@ -445,15 +537,18 @@ void MainWindow::shutdown()
     if (m_saveTimer) m_saveTimer->stop();
     if (m_vaultTimer) m_vaultTimer->stop();
     if (m_searchTimer) m_searchTimer->stop();
+    if (m_wordTimer) m_wordTimer->stop();
+    if (m_filterTimer) m_filterTimer->stop();
+    // 先等后台加密写回（可能正在打包大仓库）结束，避免与下方同步提交并发写同一个仓库文件
+    if (m_vaultThread && m_vaultThread->isRunning()) {
+        m_vaultThread->wait();
+    }
+    m_vaultBusy = false;
+    m_vaultPending = false;
     if (m_dirty && m_editingNode && !m_previewing)
         saveCurrentNode();
     if (m_diary) m_diary->save();
     if (m_doc) m_doc->save();
-    // 等待后台加密写盘结束，再执行最终同步提交与明文清理
-    if (m_vaultThread && m_vaultThread->isRunning()) {
-        m_vaultThread->quit();
-        m_vaultThread->wait(5000);
-    }
     saveUiConfig();   // 必须在清除明文之前写入，否则工作目录会残留 界面配置.json
     QString err;
     m_backupAfterVault = false;
@@ -879,8 +974,13 @@ QWidget *MainWindow::buildDiarySidebar()
     m_diaryFilter->setObjectName("search");
     m_diaryFilter->setPlaceholderText(QStringLiteral("筛选日记（标题 / 内容）"));
     connect(m_diaryFilter, &QLineEdit::textChanged, this, [this]() {
-        rebuildTree(true);
-        highlightEditorKeyword(m_diaryFilter->text().trimmed());
+        m_filterTimerDiary = true;
+        if (m_filterTimer) {
+            m_filterTimer->start();
+        } else {
+            rebuildTree(true);
+            highlightEditorKeyword(m_diaryFilter->text().trimmed());
+        }
     });
     v->addWidget(m_diaryFilter);
 
@@ -939,8 +1039,13 @@ QWidget *MainWindow::buildDocSidebar()
     m_docFilter->setObjectName("search");
     m_docFilter->setPlaceholderText(QStringLiteral("筛选文档（标题 / 内容）"));
     connect(m_docFilter, &QLineEdit::textChanged, this, [this]() {
-        rebuildTree(false);
-        highlightEditorKeyword(m_docFilter->text().trimmed());
+        m_filterTimerDiary = false;
+        if (m_filterTimer) {
+            m_filterTimer->start();
+        } else {
+            rebuildTree(false);
+            highlightEditorKeyword(m_docFilter->text().trimmed());
+        }
     });
     v->addWidget(m_docFilter);
 
@@ -1035,7 +1140,7 @@ QWidget *MainWindow::buildEditorWorkspace()
     m_titleEdit = new QLineEdit(body);
     m_titleEdit->setObjectName("title");
     m_titleEdit->setPlaceholderText(QStringLiteral("标题（可选）"));
-    connect(m_titleEdit, &QLineEdit::textChanged, this, [this]() { if (!m_loading) onEditorModified(); });
+    connect(m_titleEdit, &QLineEdit::textChanged, this, [this]() { if (!m_loading) onMetaModified(); });
     bv->addWidget(m_titleEdit);
 
     // 日记元信息行：心情 / 标签
@@ -1051,14 +1156,14 @@ QWidget *MainWindow::buildEditorWorkspace()
                                         << QStringLiteral("期待") << QStringLiteral("难过") << QStringLiteral("生气")
                                         << QStringLiteral("疲惫"));
     connect(m_moodCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
-        if (!m_loading) onEditorModified();
+        if (!m_loading) onMetaModified();
     });
     auto *tagsLab = new QLabel(QStringLiteral("标签"), m_metaRow);
     tagsLab->setObjectName("fieldLabel");
     m_tagsEdit = new QLineEdit(m_metaRow);
     m_tagsEdit->setObjectName("tags");
     m_tagsEdit->setPlaceholderText(QStringLiteral("用逗号分隔，例如：工作, 生活"));
-    connect(m_tagsEdit, &QLineEdit::textChanged, this, [this]() { if (!m_loading) onEditorModified(); });
+    connect(m_tagsEdit, &QLineEdit::textChanged, this, [this]() { if (!m_loading) onMetaModified(); });
     ml->addWidget(moodLab);
     ml->addWidget(m_moodCombo);
     ml->addWidget(tagsLab);
@@ -1073,7 +1178,11 @@ QWidget *MainWindow::buildEditorWorkspace()
     connect(m_editor, &QTextEdit::textChanged, this, [this]() {
         if (m_loading) return;
         onEditorModified();
-        updateWordCount();
+        // 字数统计节流刷新：大文档下每次按键同步改 QLabel 文本会带来额外重排
+        if (m_wordTimer)
+            m_wordTimer->start();
+        else
+            updateWordCount();
     });
     connect(m_editor, &RichTextEdit::saveRequested, this, [this]() {
         flushSave();
@@ -1085,9 +1194,15 @@ QWidget *MainWindow::buildEditorWorkspace()
     connect(m_editor, &RichTextEdit::mdCodeDecorationRequested, this, [this]() { decorateSelectionAsMarkdownCode(); });
     connect(m_editor, &QTextEdit::cursorPositionChanged, this, [this]() {
         // 拖选时每移动一个像素都会触发，节流到 45ms 合并刷新，避免选择卡顿
-        if (m_fmtTimer) m_fmtTimer->start();
+        if (!m_loading && m_fmtTimer) m_fmtTimer->start();
     });
     bv->addWidget(m_editor, 1);
+    // 大文档打开时覆盖在编辑器上的加载提示（同步 setHtml 前先绘制，避免白屏无反馈）
+    m_loadMask = new QLabel(m_editor);
+    m_loadMask->setObjectName("loadMask");
+    m_loadMask->setAlignment(Qt::AlignCenter);
+    m_loadMask->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    m_loadMask->hide();
     rv->addWidget(body, 1);
 
     // 底部字数 / 窗口缩放手柄
@@ -1716,7 +1831,8 @@ void MainWindow::refreshStats()
         });
         for (int i = 0; i < list.size() && i < 8; ++i) {
             TreeNode *n = list.at(i);
-            QString content = n->data.value("content").toString().simplified();
+            // 只截取开头部分做摘要：大文档正文可达数 MB，全文 simplified 会在每次回首页时卡顿
+            QString content = n->data.value("content").toString().left(160).simplified();
             if (content.size() > 60)
                 content = content.left(60) + QStringLiteral("…");
             auto *item = new QListWidgetItem(QStringLiteral("📅 %1　%2").arg(n->name, content), m_recentList);

@@ -206,8 +206,8 @@ int main(int argc, char **argv)
         shot(&ad, shotDir + "/00c_login.png");
         CHECK(ad.height() <= 540, "登录/注册窗口高度紧凑（<=540px）");
         CHECK(ad.findChild<QWidget *>("authBar") != nullptr, "登录窗口使用紧凑自定义标题栏");
-        CHECK(ad.windowTitle().contains(QStringLiteral("v2.8")) && ad.windowTitle().contains(QStringLiteral("记事本")),
-              "登录窗口标题显示版本号 v2.8");
+        CHECK(ad.windowTitle().contains(QStringLiteral("v2.9")) && ad.windowTitle().contains(QStringLiteral("记事本")),
+              "登录窗口标题显示版本号 v2.9");
         ad.close();
     }
 
@@ -226,12 +226,12 @@ int main(int argc, char **argv)
     win->resize(1320, 840);
     win->show();
     pump(300);
-    CHECK(win->windowTitle().contains(QStringLiteral("v2.8")),
-          "登录后主窗口标题显示版本号 v2.8");
+    CHECK(win->windowTitle().contains(QStringLiteral("v2.9")),
+          "登录后主窗口标题显示版本号 v2.9");
     {
         bool homeHasVersion = false;
         for (QLabel *l : win->findChildren<QLabel *>())
-            if (l->text().contains(QStringLiteral("v2.8")) && l->text().contains(QStringLiteral("更新日期")))
+            if (l->text().contains(QStringLiteral("v2.9")) && l->text().contains(QStringLiteral("更新日期")))
                 homeHasVersion = true;
         CHECK(homeHasVersion, "登录后首页显示版本号与更新日期");
     }
@@ -308,6 +308,23 @@ int main(int argc, char **argv)
     win->openNode(false, win->m_doc->get(bigDocId));
     pump(120);
     shot(win, shotDir + "/07_doc_big.png");
+    CHECK(win->m_editor->document()->isUndoRedoEnabled(), "大文档加载后恢复撤销/重做能力");
+    CHECK(win->m_editor->toPlainText().contains(QStringLiteral("第 400 段")), "大文档正文完整加载");
+    CHECK(!win->m_loadMask || !win->m_loadMask->isVisible(), "大文档加载完成后隐藏加载遮罩");
+
+    // 仅修改标题/标签时不应重新序列化整篇正文（大文档保存性能优化）
+    {
+        win->openNode(false, win->m_doc->get(richDocId));
+        pump(60);
+        const QString beforeHtml = win->m_doc->get(richDocId)->data.value("content_html").toString();
+        win->m_titleEdit->setText(QStringLiteral("会议纪要（改标题）"));
+        win->flushSave();
+        TreeNode *rn = win->m_doc->get(richDocId);
+        CHECK(rn && rn->data.value("title").toString() == QStringLiteral("会议纪要（改标题）"), "仅修改标题可正常保存");
+        CHECK(rn && rn->data.value("content_html").toString() == beforeHtml, "仅修改标题不重建正文 HTML");
+        win->m_titleEdit->setText(QStringLiteral("会议纪要"));
+        win->flushSave();
+    }
 
     // 正文格 / 分隔状态
     fprintf(stderr, "tree diary top=%d doc top=%d\n",

@@ -102,6 +102,7 @@ class NodeTreeWidget : public QTreeWidget {
 public:
     explicit NodeTreeWidget(QWidget *parent = nullptr);
     void setDragPrefix(const QString &prefix) { m_dragPrefix = prefix; }
+    void clearDropTarget() { m_dropTarget = nullptr; }
     static QStringList parseDraggedIds(const QMimeData *mime, const QString &prefix);
 signals:
     void nodesDropped(const QStringList &nodeIds, const QString &targetId);
