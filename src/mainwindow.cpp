@@ -17,6 +17,7 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -409,7 +410,10 @@ void MainWindow::saveCurrentNode()
     data.insert("updatedAt", (double)QDateTime::currentMSecsSinceEpoch());
 
     store->setData(node->id, data);
-    bool ok = store->save();
+    // 自动保存走异步落盘：组装 JSON 仍在 UI 线程（增量缓存都在这里），9MB 级写文件+原子改名
+    // 交给后台线程，避免每次输入停止后的自动保存让界面顿一下。切节点/切模块/退出等
+    // 需要立刻落盘的时机由 flushSave() 调 finishAsyncSave() 等待收尾。
+    bool ok = store->saveAsync();
     m_dirty = false;
     m_contentDirty = false;
     if (m_saveState)
@@ -434,6 +438,9 @@ bool MainWindow::flushSave()
     // 无实质修改时不重复序列化 HTML + 写盘，保证各类点击/菜单操作即时响应
     if (m_dirty && m_editingNode && !m_previewing)
         saveCurrentNode();
+    // 切节点 / 切模块 / 导出 / 退出等时机要求目录 JSON 确实落盘，等异步写盘收尾
+    if (m_diary) m_diary->finishAsyncSave();
+    if (m_doc) m_doc->finishAsyncSave();
     return true;
 }
 
@@ -448,6 +455,9 @@ void MainWindow::showTransientHint(const QString &text)
 
 bool MainWindow::commitVaultSync(QString *msg, bool clearPlain)
 {
+    // 必须确保目录 JSON 已写到 workDir，否则加密仓库会收进旧内容
+    if (m_diary) m_diary->finishAsyncSave();
+    if (m_doc) m_doc->finishAsyncSave();
     QJsonObject payload = Vault::collect(m_paths.workDir);
     QString err;
     bool ok = Vault::save(payload, m_password, m_paths.vaultPath, &err);
@@ -465,6 +475,10 @@ bool MainWindow::commitVaultSync(QString *msg, bool clearPlain)
 bool MainWindow::commitVault(QString *msg, bool clearPlain)
 {
     Q_UNUSED(msg);
+    // 后台线程要从 workDir 收集文件，先确保目录 JSON 的异步写盘已落到 workDir，
+    // 否则会把旧内容收进加密仓库
+    if (m_diary) m_diary->finishAsyncSave();
+    if (m_doc) m_doc->finishAsyncSave();
     // 始终在后台线程完成「收集 + PBKDF2 + AES 写回」，
     // 避免 20 万次 PBKDF2 及全量文件读取阻塞 UI 造成鼠标点击迟钝
     if (m_vaultBusy) {
@@ -547,6 +561,8 @@ void MainWindow::shutdown()
     m_vaultPending = false;
     if (m_dirty && m_editingNode && !m_previewing)
         saveCurrentNode();
+    if (m_diary) m_diary->finishAsyncSave();
+    if (m_doc) m_doc->finishAsyncSave();
     if (m_diary) m_diary->save();
     if (m_doc) m_doc->save();
     saveUiConfig();   // 必须在清除明文之前写入，否则工作目录会残留 界面配置.json
@@ -627,8 +643,12 @@ void MainWindow::buildUi()
     m_stack = new QStackedWidget(row);
     m_stack->addWidget(buildHomePage());
     m_stack->addWidget(buildEditorWorkspace());
-    m_stack->addWidget(buildSearchPage());
-    m_stack->addWidget(buildSettingsPage());
+    // 搜索页 / 设置页改为首次进入时再构建：启动时创建并 polish 这两个不可见页面要 ~70ms，
+    // 改成 placeholder，goModule 进对应模块时再真正建控件，启动与登录都更快。
+    auto *searchStub = new QWidget(m_stack);
+    m_stack->addWidget(searchStub);
+    auto *settingsStub = new QWidget(m_stack);
+    m_stack->addWidget(settingsStub);
     rowLay->addWidget(m_stack, 1);
 
     rootLay->addWidget(row, 1);
@@ -1231,6 +1251,32 @@ QWidget *MainWindow::buildEditorWorkspace()
 
 // ============================================================ 搜索页 / 设置页
 
+void MainWindow::ensureSearchPage()
+{
+    if (m_searchPage || !m_stack)
+        return;
+    m_searchPage = buildSearchPage();
+    QWidget *stub = m_stack->widget(2);
+    m_stack->insertWidget(2, m_searchPage);
+    if (stub) {
+        m_stack->removeWidget(stub);
+        stub->deleteLater();
+    }
+}
+
+void MainWindow::ensureSettingsPage()
+{
+    if (m_settingsPage || !m_stack)
+        return;
+    m_settingsPage = buildSettingsPage();
+    QWidget *stub = m_stack->widget(3);
+    m_stack->insertWidget(3, m_settingsPage);
+    if (stub) {
+        m_stack->removeWidget(stub);
+        stub->deleteLater();
+    }
+}
+
 QWidget *MainWindow::buildSearchPage()
 {
     auto *page = new QWidget(this);
@@ -1476,7 +1522,13 @@ void MainWindow::applyTheme(const QString &key, bool persist)
     if (!Theme::exists(key))
         return;
     m_themeKey = key;
-    qApp->setStyleSheet(Theme::buildStyle(key, m_fontSize));
+    // 启动时先 applyTheme 再 applyFontSize：两者都会整份重建 QSS 并对全窗口重刷，
+    // 实测各 ~90-150ms。这里记住上次生效的组合，参数没变就不再重复设置样式表。
+    if (m_appliedStyleKey != key || m_appliedStyleFont != m_fontSize) {
+        qApp->setStyleSheet(Theme::buildStyle(key, m_fontSize));
+        m_appliedStyleKey = key;
+        m_appliedStyleFont = m_fontSize;
+    }
     if (m_themeCombo) {
         m_themeCombo->setProperty("loading", true);
         int idx = m_themeCombo->findData(key);
@@ -1488,15 +1540,22 @@ void MainWindow::applyTheme(const QString &key, bool persist)
         if (m_vaultTimer && !m_vaultTimer->isActive())
             m_vaultTimer->start();
     }
-    if (m_calendar)
-        m_calendar->setSelectedDate(m_calendar->selectedDate());   // 按新主题重绘日期盘
+    // 只有真的换了主题配色才需要重绘日期盘（QSS 由全局样式表驱动，无需逐按钮改属性）
+    if (m_calendar && m_appliedCalendarTheme != key) {
+        m_calendar->setSelectedDate(m_calendar->selectedDate());
+        m_appliedCalendarTheme = key;
+    }
 }
 
 void MainWindow::applyFontSize(int size, bool persist)
 {
     m_fontSize = qBound(11, size, 20);
     // 以基准字号统一缩放整套样式，保持标题/正文/辅助文字的字号层次
-    qApp->setStyleSheet(Theme::buildStyle(m_themeKey, m_fontSize));
+    if (m_appliedStyleKey != m_themeKey || m_appliedStyleFont != m_fontSize) {
+        qApp->setStyleSheet(Theme::buildStyle(m_themeKey, m_fontSize));
+        m_appliedStyleKey = m_themeKey;
+        m_appliedStyleFont = m_fontSize;
+    }
     if (m_fontCombo) {
         m_fontCombo->setProperty("loading", true);
         int idx = m_fontCombo->findData(m_fontSize);
@@ -1679,7 +1738,11 @@ void MainWindow::goModule(const QString &module)
         m_stack->setCurrentIndex(1);
         toggleSidebarCollapsed(m_sidebarCollapsed, false);
         m_metaRow->show();
-        rebuildTree(true);
+        // 重复切回日记页（例如从首页点「查看全部」）时目录树与日历标记并未变化，
+        // 原实现每次 rebuildTree + 全量日期解析要 ~110ms；已就绪就跳过。
+        if (prev != mod || !m_diaryTreeReady) {
+            rebuildTree(true);
+        }
         refreshCalendarMarks();
         TreeNode *node = m_diary->get(m_currentDiaryId);
         if (!node || node->kind != QLatin1String("diary")) {
@@ -1707,7 +1770,9 @@ void MainWindow::goModule(const QString &module)
         m_stack->setCurrentIndex(1);
         toggleSidebarCollapsed(m_sidebarCollapsed, false);
         m_metaRow->hide();
-        rebuildTree(false);
+        if (prev != mod || !m_docTreeReady) {
+            rebuildTree(false);
+        }
         TreeNode *node = m_doc->get(m_currentDocId);
         if (node && node->kind == QLatin1String("doc")) {
             openNodeById(false, node->id);
@@ -1723,12 +1788,14 @@ void MainWindow::goModule(const QString &module)
                 clearEditor();
         }
     } else if (mod == QLatin1String("search")) {
+        ensureSearchPage();
         m_stack->setCurrentIndex(2);
         if (m_searchEdit) {
             m_searchEdit->setFocus();
             m_searchEdit->selectAll();
         }
     } else if (mod == QLatin1String("settings")) {
+        ensureSettingsPage();
         m_stack->setCurrentIndex(3);
         if (m_setAccount) {
             m_setAccount->setText(QStringLiteral("用户名：%1　　密保问题：%2　　"
@@ -1850,8 +1917,10 @@ void MainWindow::refreshCalendarMarks()
     if (!m_calendar || !m_diary)
         return;
     QSet<QString> marks;
+    marks.reserve(m_diary->nodes.size() / 2);
     for (const TreeNode &n : m_diary->nodes) {
-        if (n.kind == QLatin1String("diary") && QDate::fromString(n.name, "yyyy-MM-dd").isValid())
+        // 用节点自带的日期缓存（加载/改名时已解析一次），不再每次切页都做几千次 QDate::fromString
+        if (n.kind == QLatin1String("diary") && n.dateValid)
             marks.insert(n.name);
     }
     m_calendar->setMarkedDates(marks);

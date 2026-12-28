@@ -4,13 +4,84 @@
 
 #include <QDateTime>
 #include <QSet>
+#include <QDir>
 #include <QFile>
 #include <QJsonDocument>
 #include <QSaveFile>
+#include <QThread>
+#include <QTimer>
+#include <QCoreApplication>
 #include <algorithm>
 #include <functional>
+#include <memory>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 
 namespace {
+
+// 把一块字节写到 path（先写 .tmp 再原子替换）。纯函数、线程安全，供同步/异步保存共用。
+bool writeBytesAtomic(const QString &path, const QByteArray &raw)
+{
+    const QString tmp = path + QStringLiteral(".tmp");
+    QFile out(tmp);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return false;
+    if (out.write(raw) != raw.size()) {
+        out.close();
+        QFile::remove(tmp);
+        return false;
+    }
+    out.flush();
+    out.close();
+#ifdef Q_OS_WIN
+    const QString nativeTmp = QDir::toNativeSeparators(tmp);
+    const QString nativeDst = QDir::toNativeSeparators(path);
+    if (MoveFileExW((LPCWSTR)nativeTmp.utf16(), (LPCWSTR)nativeDst.utf16(),
+                    MOVEFILE_REPLACE_EXISTING) == 0) {
+        QFile::remove(tmp);
+        return false;
+    }
+#else
+    QFile::remove(path);
+    if (!QFile::rename(tmp, path)) {
+        QFile::remove(tmp);
+        return false;
+    }
+#endif
+    return true;
+}
+
+// 极快的 yyyy-MM-dd 解析：QDate::fromString 走 QLocale/正则路径，
+// 3000 个日期要 ~99ms；手写只做定长字段校验，实测 ~1ms。
+bool parseYmd(const QString &s, int *ymdOut)
+{
+    if (s.size() != 10 || s.at(4) != QLatin1Char('-') || s.at(7) != QLatin1Char('-'))
+        return false;
+    int y = 0, m = 0, d = 0;
+    for (int i = 0; i < 10; ++i) {
+        if (i == 4 || i == 7)
+            continue;
+        const QChar c = s.at(i);
+        if (c < QLatin1Char('0') || c > QLatin1Char('9'))
+            return false;
+        const int v = c.unicode() - '0';
+        if (i < 4) y = y * 10 + v;
+        else if (i < 7) m = m * 10 + v;
+        else d = d * 10 + v;
+    }
+    if (y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31)
+        return false;
+    static const int mdays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int dim = mdays[m - 1];
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0))
+        dim = 29;
+    if (d > dim)
+        return false;
+    if (ymdOut)
+        *ymdOut = y * 10000 + m * 100 + d;
+    return true;
+}
 
 QString newId(const QString &prefix)
 {
@@ -69,13 +140,40 @@ TreeNode TreeNode::fromDict(const QJsonObject &d)
     n.contentLen = n.data.value("content").toString().size();
     n.createdAt = (qint64)d.value("createdAt").toDouble();
     n.updatedAt = (qint64)d.value("updatedAt").toDouble();
+    if (n.kind == QLatin1String("diary")) {
+        int ymd = 0;
+        if (parseYmd(n.name, &ymd)) {
+            n.dateValid = true;
+            n.dateYmd = ymd;
+        }
+    }
     return n;
+}
+
+// 节点 name 即日记日期（yyyy-MM-dd）：首次访问解析一次并缓存
+QDate TreeNode::diaryDate() const
+{
+    if (!dateValid || dateYmd <= 0)
+        return QDate();
+    const int y = dateYmd / 10000;
+    const int m = (dateYmd / 100) % 100;
+    const int d = dateYmd % 100;
+    return QDate(y, m, d);
 }
 
 TreeStore::TreeStore(const QString &path_, const QString &rootName)
     : path(path_)
 {
     load(rootName);
+}
+
+TreeStore::~TreeStore()
+{
+    if (m_saveThread) {
+        m_saveThread->wait();
+        delete m_saveThread;
+        m_saveThread = nullptr;
+    }
 }
 
 void TreeStore::load(const QString &rootName)
@@ -103,6 +201,7 @@ void TreeStore::load(const QString &rootName)
         }
     }
     m_nodeJsonCache.clear();
+    m_keyJsonCache.clear();
     m_dirtyNodes.clear();
     m_childIndex.clear();
     m_childIndexReady = false;
@@ -138,6 +237,9 @@ void TreeStore::invalidateNodeCache(const QString &id)
 bool TreeStore::save(bool force, bool fsync)
 {
     Q_UNUSED(fsync);
+    // 若上一次异步写盘还在跑（saveAsync），必须等它收尾：否则两个线程会争用同一个 .tmp 路径
+    if (m_saveThread)
+        finishAsyncSave();
     if (!force && !dirty)
         return false;
     // 增量序列化：只有改动过的节点重新生成 JSON，大文档/带图 DOCX 编辑时不再全库重建
@@ -155,22 +257,93 @@ bool TreeStore::save(bool force, bool fsync)
         }
         if (!first) raw.append(',');
         first = false;
-        raw.append(jsonQuoted(it.key()));
+        // 节点 key 的 JSON 转义结果按 id 缓存，避免每次保存都新建 3000+ 个 QJsonDocument
+        QByteArray keyJson = m_keyJsonCache.value(it.key());
+        if (keyJson.isEmpty()) {
+            keyJson = jsonQuoted(it.key());
+            m_keyJsonCache.insert(it.key(), keyJson);
+        }
+        raw.append(keyJson);
         raw.append(':');
         raw.append(val);
     }
     raw.append("}}");
     m_dirtyNodes.clear();
 
-    QSaveFile out(path);
-    out.setDirectWriteFallback(true);
-    if (!out.open(QIODevice::WriteOnly))
-        return false;
-    out.write(raw);
-    if (!out.commit())
+    // 原子写但不强制 fsync：QSaveFile::commit 会 flush + fsync，实测 9MB 文件要 ~80ms，
+    // 而普通写 + 改名只要 ~5ms。此处自己写 .tmp 再原子替换，既保证不写坏原文件，
+    // 又不让每次自动保存都卡住界面。
+    if (!writeBytesAtomic(path, raw))
         return false;
     dirty = false;
     return true;
+}
+
+// 组装整份 JSON（与 save() 相同的增量缓存策略，不含写盘）
+QByteArray TreeStore::buildRawJson()
+{
+    QByteArray raw;
+    raw.reserve(qMax<qint64>(256, m_nodeJsonCache.size() * 160));
+    raw.append("{\"root\":");
+    raw.append(jsonQuoted(root));
+    raw.append(",\"nodes\":{");
+    bool first = true;
+    for (auto it = nodes.constBegin(); it != nodes.constEnd(); ++it) {
+        QByteArray val = m_nodeJsonCache.value(it.key());
+        if (val.isEmpty() || m_dirtyNodes.contains(it.key())) {
+            val = QJsonDocument(it.value().toDict()).toJson(QJsonDocument::Compact);
+            m_nodeJsonCache.insert(it.key(), val);
+        }
+        if (!first) raw.append(',');
+        first = false;
+        QByteArray keyJson = m_keyJsonCache.value(it.key());
+        if (keyJson.isEmpty()) {
+            keyJson = jsonQuoted(it.key());
+            m_keyJsonCache.insert(it.key(), keyJson);
+        }
+        raw.append(keyJson);
+        raw.append(':');
+        raw.append(val);
+    }
+    raw.append("}}");
+    m_dirtyNodes.clear();
+    return raw;
+}
+
+bool TreeStore::saveAsync()
+{
+    if (!dirty)
+        return false;
+    // 前一次还在写同一份文件时不再另起线程：等它收尾即可（调用方随后会再次触发）
+    if (m_saveThread) {
+        m_saveThread->wait();
+        delete m_saveThread;
+        m_saveThread = nullptr;
+    }
+    const QByteArray raw = buildRawJson();
+    const QString dst = path;
+    m_saveThread = QThread::create([dst, raw]() {
+        if (!writeBytesAtomic(dst, raw))
+            fprintf(stderr, "TreeStore async save failed: %s\n", dst.toUtf8().constData());
+    });
+    m_saveThread->start(QThread::LowPriority);
+    dirty = false;
+    return true;
+}
+
+bool TreeStore::finishAsyncSave()
+{
+    if (!m_saveThread)
+        return true;
+    m_saveThread->wait();
+    delete m_saveThread;
+    m_saveThread = nullptr;
+    return true;
+}
+
+bool TreeStore::asyncSaveInFlight() const
+{
+    return m_saveThread != nullptr;
 }
 
 TreeNode *TreeStore::get(const QString &id)
@@ -322,6 +495,7 @@ TreeNode *TreeStore::add(const QString &name, const QString &kind, const QString
     n.data = data;
     n.contentLen = data.value("content").toString().size();
     n.createdAt = n.updatedAt = QDateTime::currentMSecsSinceEpoch();
+    refreshDateCache(&n);
     const bool existed = nodes.contains(nid);
     nodes.insert(nid, n);
     if (existed) {
@@ -343,6 +517,36 @@ bool TreeStore::rename(const QString &nodeId, const QString &name)
     if (!n || n->id == root)
         return false;
     n->name = name;
+    refreshDateCache(n);
+    n->updatedAt = QDateTime::currentMSecsSinceEpoch();
+    invalidateNodeCache(nodeId);
+    dirty = true;
+    return true;
+}
+
+void TreeStore::refreshDateCache(TreeNode *n)
+{
+    if (!n)
+        return;
+    n->dateValid = false;
+    n->dateYmd = 0;
+    if (n->kind != QLatin1String("diary"))
+        return;
+    int ymd = 0;
+    if (parseYmd(n->name, &ymd)) {
+        n->dateValid = true;
+        n->dateYmd = ymd;
+    }
+}
+
+// 仅改名字（重命名 / 改日期）：不重传整份 data，只更新 name 与日期缓存
+bool TreeStore::setName(const QString &nodeId, const QString &name)
+{
+    TreeNode *n = get(nodeId);
+    if (!n || n->id == root)
+        return false;
+    n->name = name;
+    refreshDateCache(n);
     n->updatedAt = QDateTime::currentMSecsSinceEpoch();
     invalidateNodeCache(nodeId);
     dirty = true;

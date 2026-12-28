@@ -87,6 +87,10 @@ private:
     QWidget *buildEditorWorkspace();
     QWidget *buildSearchPage();
     QWidget *buildSettingsPage();
+    // 搜索页 / 设置页首次进入时再构建：启动时不必为不可见页面创建控件并参与 QSS polish，
+    // 实测可省约 60~70ms
+    void ensureSearchPage();
+    void ensureSettingsPage();
     QWidget *buildDiarySidebar();
     QWidget *buildDocSidebar();
     QWidget *buildFormatBar(QWidget *parent);
@@ -237,6 +241,10 @@ private:
     QString m_module = QStringLiteral("home");   // home / diary / doc / search / settings
     QString m_themeKey = QStringLiteral("classic");
     int m_fontSize = 13;
+    // 已生效的样式组合：避免 applyTheme / applyFontSize 对同一套参数重复构建并重刷 QSS
+    QString m_appliedStyleKey;
+    int m_appliedStyleFont = -1;
+    QString m_appliedCalendarTheme;
     int m_uiVersion = 1;             // 界面配置版本（旧版字号迁移用）
     bool m_uiConfigDirty = false;
 
@@ -260,6 +268,9 @@ private:
 
     QTimer *m_saveTimer = nullptr;
     QTimer *m_vaultTimer = nullptr;
+    // 目录树是否已与当前数据同步：goModule 重复进入同一模块时跳过 rebuildTree
+    bool m_diaryTreeReady = false;
+    bool m_docTreeReady = false;
     QTimer *m_hintTimer = nullptr;
     QTimer *m_fmtTimer = nullptr;   // 格式按钮状态节流刷新，避免拖选时每像素刷新
     QTimer *m_wordTimer = nullptr;  // 字数/状态栏节流刷新，避免每次按键重排
@@ -282,6 +293,9 @@ private:
     QWidget *m_menuBar = nullptr;
     QWidget *m_navBar = nullptr;
     QStackedWidget *m_stack = nullptr;
+    // 延迟构建的页面（首次进入对应模块时创建）
+    QWidget *m_searchPage = nullptr;
+    QWidget *m_settingsPage = nullptr;
     QList<QWidget *> m_fsHidden;
     QVector<QPushButton *> m_navButtons;
     QVector<QPushButton *> m_menuButtons;

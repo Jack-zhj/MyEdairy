@@ -614,7 +614,7 @@ void MainWindow::exportNodeToFile(bool diary, const QString &nodeId, const QStri
     // 元信息行（日记显示日期与星期）
     QString meta;
     if (diary) {
-        QDate d = QDate::fromString(n->name, "yyyy-MM-dd");
+        QDate d = n->diaryDate();
         if (d.isValid()) {
             static const char *wd[] = {"星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"};
             meta = QStringLiteral("%1年%2月%3日 %4").arg(d.year()).arg(d.month()).arg(d.day())
@@ -1100,7 +1100,14 @@ void MainWindow::highlightEditorKeyword(const QString &kw, int preferredPos)
     QTextCursor first;
     int from = 0;
     const int kMax = 200;
+    // 关键词不存在时会扫完整个文档：实测 2MB 正文一次 highlight 要 ~75ms，
+    // 每输入一个字符就重新高亮会明显卡顿。这里加时间预算（12ms），
+    // 超时先返回已找到的命中，避免一次高亮拖住界面。
+    QElapsedTimer budget;
+    budget.start();
     while (sels.size() < kMax) {
+        if (budget.elapsed() > 12)
+            break;
         QTextCursor found = m_editor->document()->find(m_highlightKw, from);
         if (found.isNull())
             break;

@@ -10,6 +10,7 @@
 #include <QTextDocument>
 #include <QTextEdit>
 #include <QTreeWidget>
+#include <QVector>
 #include <QWidget>
 
 class QDragEnterEvent;
@@ -85,6 +86,7 @@ signals:
     void dateClicked(const QDate &date);
 private:
     void rebuild();
+    void refreshDayProperties();   // 同月切日期/改标记时只刷新属性，不重建按钮
     QDate m_viewMonth;          // 当月 1 号
     QDate m_selected;
     QSet<QString> m_marked;
@@ -94,6 +96,8 @@ private:
     QPushButton *m_today = nullptr;
     QWidget *m_gridHost = nullptr;
     QGridLayout *m_grid = nullptr;
+    QVector<QPushButton *> m_dayButtons;   // 42 个日期按钮缓存，避免每次重建
+    QVector<QDate> m_dayDates;
 };
 
 // 支持左键自由拖拽移动目录/文件（含多选）的树控件

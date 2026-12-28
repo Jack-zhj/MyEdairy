@@ -167,6 +167,11 @@ void MainWindow::rebuildTree(bool diary)
     highlightTreeKeyword(diary, filter);
     if (!selectedId.isEmpty())
         selectTreeNode(diary, selectedId);
+    // 标记该模块的目录树为最新：goModule 重复进入同一页时不再无谓重建
+    if (diary)
+        m_diaryTreeReady = true;
+    else
+        m_docTreeReady = true;
     Q_UNUSED(selectedId);
 }
 
@@ -262,6 +267,57 @@ void MainWindow::openNodeById(bool diary, const QString &nodeId)
     if (m_editingNode && !m_previewing && !m_loading && m_editNodeId == nodeId && m_editNodeIsDiary == diary) {
         selectTreeNode(diary, nodeId);
         if (m_editor) m_editor->setFocus();
+        return;
+    }
+    // 从首页/搜索等模块切回同一篇日记（编辑器里仍是该篇已解析内容、未改动且没有预览）时
+    // 直接复用：大日记重新 setHtml 解析要 ~40ms，这里只恢复编辑态并刷新头部/元信息。
+    const bool canReuse = m_editor && !m_previewing && !m_loading
+                          && m_editNodeId == nodeId && m_editNodeIsDiary == diary
+                          && !m_dirty && !m_editor->document()->isModified()
+                          && !m_editor->isReadOnly();
+    if (canReuse) {
+        m_loading = true;
+        m_dirty = false;
+        m_contentDirty = false;
+        clearEditorHighlight();
+        m_editingNode = true;
+        const QJsonObject data = node->data;
+        if (m_titleEdit) {
+            m_titleEdit->setReadOnly(false);
+            m_titleEdit->setEnabled(true);
+            m_titleEdit->setText(data.value("title").toString());
+        }
+        if (diary) {
+            m_metaRow->show();
+            if (m_moodCombo) {
+                m_moodCombo->setEnabled(true);
+                const int mi = m_moodCombo->findText(data.value("mood").toString());
+                m_moodCombo->setCurrentIndex(mi >= 0 ? mi : 0);
+            }
+            if (m_tagsEdit) {
+                m_tagsEdit->setEnabled(true);
+                m_tagsEdit->setReadOnly(false);
+                m_tagsEdit->setText(data.value("tags").toString());
+            }
+        } else {
+            m_metaRow->hide();
+        }
+        if (m_fmtBar)
+            m_fmtBar->setEnabled(!m_previewing);
+        m_editor->setReadOnly(false);
+        m_loading = false;
+        updateEditorHeader();
+        updateWordCount();
+        updateFormatButtons();
+        if (m_saveState)
+            m_saveState->clear();
+        if (diary && m_calendar) {
+            const QDate d = node->diaryDate();
+            if (d.isValid())
+                m_calendar->setSelectedDate(d);
+        }
+        selectTreeNode(diary, nodeId);
+        m_editor->setFocus();
         return;
     }
     openNode(diary, node);
@@ -944,7 +1000,7 @@ void MainWindow::updateEditorHeader()
         return;
     }
     if (m_editNodeIsDiary) {
-        QDate d = QDate::fromString(node->name, "yyyy-MM-dd");
+        QDate d = node->diaryDate();
         if (d.isValid()) {
             static const char *wd[] = {"星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"};
             m_dateTitle->setText(QStringLiteral("%1年%2月%3日").arg(d.year()).arg(d.month()).arg(d.day()));
@@ -1097,7 +1153,7 @@ void MainWindow::openNode(bool diary, TreeNode *node)
     if (m_saveState)
         m_saveState->clear();
     if (diary && m_calendar) {
-        QDate d = QDate::fromString(node->name, "yyyy-MM-dd");
+        QDate d = node->diaryDate();
         if (d.isValid())
             m_calendar->setSelectedDate(d);
     }

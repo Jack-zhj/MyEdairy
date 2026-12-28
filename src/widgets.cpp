@@ -425,9 +425,14 @@ void CalendarPanel::setSelectedDate(const QDate &date)
     if (!date.isValid())
         return;
     m_selected = date;
-    if (date.year() != m_viewMonth.year() || date.month() != m_viewMonth.month())
+    if (date.year() != m_viewMonth.year() || date.month() != m_viewMonth.month()) {
         m_viewMonth = QDate(date.year(), date.month(), 1);
-    rebuild();
+        rebuild();
+        return;
+    }
+    // 同月切换日期：只需改「selected」状态属性，不销毁重建 42 个按钮。
+    // 打开日记时会调用本函数，原实现每次都会 deleteLater+new 整盘按钮，带来明显卡顿与内存抖动。
+    refreshDayProperties();
 }
 
 void CalendarPanel::setMarkedDates(const QSet<QString> &diaryDates)
@@ -436,7 +441,38 @@ void CalendarPanel::setMarkedDates(const QSet<QString> &diaryDates)
     if (m_marked == diaryDates)
         return;
     m_marked = diaryDates;
-    rebuild();
+    // 标记只影响本月的按钮：同样只刷新属性，不重建控件
+    refreshDayProperties();
+}
+
+// 只更新已有日期按钮的 selected / marked / today 状态并重绘
+void CalendarPanel::refreshDayProperties()
+{
+    if (m_dayButtons.size() != 42) {
+        rebuild();
+        return;
+    }
+    static const QDate today = QDate::currentDate();
+    for (int i = 0; i < 42; ++i) {
+        QPushButton *b = m_dayButtons.at(i);
+        if (!b)
+            continue;
+        const QDate d = m_dayDates.at(i);
+        const bool inMonth = (d.month() == m_viewMonth.month() && d.year() == m_viewMonth.year());
+        const bool sel = (d == m_selected);
+        const bool mark = inMonth && m_marked.contains(d.toString(QStringLiteral("yyyy-MM-dd")));
+        const bool tod = inMonth && d == today;
+        if (b->property("selected").toBool() == sel && b->property("marked").toBool() == mark
+            && b->property("today").toBool() == tod)
+            continue;
+        b->setProperty("selected", sel);
+        b->setProperty("marked", mark);
+        b->setProperty("today", tod);
+        // 动态属性驱动 QSS 选择器，需要重新 polish 才会应用新样式
+        b->style()->unpolish(b);
+        b->style()->polish(b);
+        b->update();
+    }
 }
 
 void CalendarPanel::rebuild()
@@ -449,6 +485,8 @@ void CalendarPanel::rebuild()
         }
         delete it;
     }
+    m_dayButtons.clear();
+    m_dayDates.clear();
     m_label->setText(QStringLiteral("%1年%2月").arg(m_viewMonth.year()).arg(m_viewMonth.month()));
 
     static const char *wdText[] = {"一", "二", "三", "四", "五", "六", "日"};
@@ -462,6 +500,8 @@ void CalendarPanel::rebuild()
     int firstDow = m_viewMonth.dayOfWeek();      // 1=周一 ... 7=周日
     QDate start = m_viewMonth.addDays(-(firstDow - 1));
     const QDate today = QDate::currentDate();
+    m_dayButtons.reserve(42);
+    m_dayDates.reserve(42);
     for (int i = 0; i < 42; ++i) {
         QDate d = start.addDays(i);
         bool inMonth = (d.month() == m_viewMonth.month() && d.year() == m_viewMonth.year());
@@ -478,12 +518,17 @@ void CalendarPanel::rebuild()
         const QDate clicked = d;
         connect(b, &QPushButton::clicked, this, [this, clicked]() {
             m_selected = clicked;
-            if (clicked.year() != m_viewMonth.year() || clicked.month() != m_viewMonth.month())
+            if (clicked.year() != m_viewMonth.year() || clicked.month() != m_viewMonth.month()) {
                 m_viewMonth = QDate(clicked.year(), clicked.month(), 1);
-            rebuild();
+                rebuild();
+            } else {
+                refreshDayProperties();
+            }
             emit dateClicked(clicked);
         });
         m_grid->addWidget(b, 1 + i / 7, i % 7);
+        m_dayButtons.append(b);
+        m_dayDates.append(d);
     }
     m_grid->setRowStretch(7, 1);
 }

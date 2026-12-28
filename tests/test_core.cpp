@@ -138,6 +138,29 @@ int main(int argc, char **argv)
     auto mg = ts2.merge(d2Id, f1Id);
     CHECK(!mg.first, "禁止把同目录节点合并到父目录(移动无效, 但同父)");
 
+    // 6b. 日期缓存 / 异步写盘一致性
+    {
+        TreeNode *d3 = ts2.add("2026-12-23", "diary", ts2.root, QJsonObject{{"content", "异步保存内容"}});
+        const QString d3Id = d3->id;
+        CHECK(ts2.get(d3Id)->dateValid && ts2.get(d3Id)->diaryDate() == QDate(2026, 12, 23), "日记日期缓存有效");
+        CHECK(ts2.rename(d3Id, "非日期名称") && !ts2.get(d3Id)->dateValid && !ts2.get(d3Id)->diaryDate().isValid(), "改名非日期后日期缓存失效");
+        CHECK(ts2.rename(d3Id, "2026-12-24") && ts2.get(d3Id)->diaryDate() == QDate(2026, 12, 24), "重命名后日期缓存刷新");
+        CHECK(ts2.rename(d3Id, "2026-12-23"), "改回日期名");
+        CHECK(ts2.saveAsync(), "异步保存触发");
+        CHECK(ts2.finishAsyncSave(), "异步保存收尾");
+        CHECK(!ts2.asyncSaveInFlight(), "异步保存已结束");
+        TreeStore ts3(tmp.absoluteFilePath("tree.json"));
+        CHECK(ts3.get(d3Id) && ts3.get(d3Id)->data.value("content").toString() == "异步保存内容", "异步保存落盘内容正确");
+        // 连续两次异步保存（第二次等第一次收尾，不产生 .tmp 冲突）与同步 save 混用
+        CHECK(ts2.rename(d3Id, "2026-12-25"), "第二次修改");
+        CHECK(ts2.saveAsync(), "第二次异步保存");
+        CHECK(ts2.save(true), "异步写盘进行中再走同步保存");
+        CHECK(!ts2.asyncSaveInFlight(), "同步保存已等待异步写盘收尾");
+        TreeStore ts4(tmp.absoluteFilePath("tree.json"));
+        CHECK(ts4.get(d3Id) && ts4.get(d3Id)->name == "2026-12-25", "异步+同步混用后落盘内容正确");
+        CHECK(!QFileInfo::exists(tmp.absoluteFilePath("tree.json.tmp")), "保存后不残留 .tmp 文件");
+    }
+
     // 7. HTML 压缩兼容
     QString html = "<html><head></head><body><p style=\"margin-top:0px; margin-bottom:0px;\">" + QString("<p>hello</p>").repeated(20000) + "</p></body></html>";
     QString packed = HtmlStore::pack(html);
