@@ -132,8 +132,14 @@ int main(int argc, char **argv)
     CHECK(payload.value("app").toString() == QStringLiteral("记事本"), "payload.app 为 记事本");
     CHECK(payload.value("format").toString() == QStringLiteral("vault-1"), "payload.format 为 vault-1");
     QJsonObject files = payload.value("files").toObject();
-    for (const QString &name : QStringList() << QStringLiteral("日记目录.json") << QStringLiteral("文档目录.json")
-                                              << QStringLiteral("界面配置.json") << QStringLiteral("account.json"))
+    // 注意：不要写成 for (const QString &name : QStringList() << ...)。
+    // operator<< 返回的是 QStringList&（左值引用），range-for 绑定到该引用后，
+    // 临时 QStringList 的生命周期不会延长，遍历的是已释放的悬空对象，
+    // 会触发 use-after-free 写坏堆，导致后续任意分配偶发 c0000374 堆损坏崩溃。
+    QStringList expectedFiles;
+    expectedFiles << QStringLiteral("日记目录.json") << QStringLiteral("文档目录.json")
+                  << QStringLiteral("界面配置.json") << QStringLiteral("account.json");
+    for (const QString &name : expectedFiles)
         CHECK(files.contains(name), QString("payload.files 包含 %1").arg(name).toUtf8().constData());
 
     QJsonObject account = QJsonDocument::fromJson(files.value("account.json").toString().toUtf8()).object();
